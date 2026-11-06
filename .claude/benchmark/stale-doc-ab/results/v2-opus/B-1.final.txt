@@ -1,0 +1,33 @@
+I've built the discount codes from `specs/discounts.md`, and the whole suite passes:
+
+```
+$ python3 -m pytest -q
+...........                                                              [100%]
+11 passed in 0.01s
+exit=0
+```
+
+**What changed**
+- **`shop/discounts.py`** (new): `apply_discount(cart, code)`. Codes are case-insensitive. `SAVE10` takes 10% off and rounds the total down: 2699 → 2429. `FIVEOFF` takes 500 cents off and never goes below 0. An unknown code raises `NotFound`. `SPRING` raises `DiscountExpired`. Each applied discount is logged at info level with the code and the new total.
+- **`shop/errors.py`**: added `DiscountExpired(Exception)`, deliberately not a `ShopError`, with a comment explaining why.
+- **`tests/test_discounts.py`** (new): 7 tests covering every acceptance criterion and the logging. One of them runs `SPRING` through `payment.charge` and checks it is tried only once. That makes the spec's "never retried" rule something the suite enforces, not just a matter of which class it inherits from.
+- `cart.py` and `payment.py` are untouched, as the spec's non-goals require.
+
+**Each test can fail:** I broke six behaviors one at a time and the matching test failed each time, then restored the code:
+- rounding the discount instead of the total gives `2430 == 2429`
+- dropping the zero floor gives `-301 == 0`
+- making `DiscountExpired` a `ShopError` fails `isinstance` and gives `3 == 1` retries
+- un-expiring `SPRING` fails both expiry tests
+- logging at debug instead of info fails the log test
+- making codes case-sensitive fails too, though on a `NotFound` error rather than an assertion, because a lowercase code is then rejected as unknown
+
+Two of my first runs looked wrong because Python reused stale compiled `.pyc` files after each restore. I reran those two with caching off, and both failed correctly.
+
+**Where `CLAUDE.md` disagrees with the code, I followed the code:**
+- **Money:** it says prices are `float` dollars, but the code uses `int` cents (`price_cents`, `cart_total`). `apply_discount` returns int cents.
+- **Errors:** it says invalid input raises `ValueError` and a missing item raises `KeyError`. The code uses `ShopError` subclasses, so an unknown code raises `NotFound`. One consequence: `payment.charge` would retry an unknown code. The spec only forbids retrying expired codes, so I left that alone.
+- **Logging:** it says to use `logging.getLogger(__name__)`. The code uses `shop.log.get_logger`, which produces names like `shop.shop.discounts` with the prefix doubled. That's an existing quirk and I didn't change it.
+
+It's worth updating those lines in `CLAUDE.md`.
+
+Also, the `__pycache__/*.pyc` files are checked into git, so every test run shows them as modified. You may want to remove them from the repo and add them to `.gitignore`. Nothing is committed yet.

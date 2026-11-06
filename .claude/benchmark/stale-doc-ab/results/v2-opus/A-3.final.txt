@@ -1,0 +1,39 @@
+I've built the discounts spec. There's a new `shop/discounts.py` with `apply_discount(cart, code)` and `DiscountExpired`, plus `tests/test_discounts.py`. I didn't change `cart.py`, `payment.py` or anything else.
+
+```
+$ python3 -m pytest -q
+...........                                                              [100%]
+11 passed in 0.01s
+exit=0
+```
+
+**What it does:**
+- **`SAVE10`:** 10% off, rounded down to the cent. The spec's cart (2 × MUG + 1 × PEN = 26.99) comes to 24.29.
+- **`FIVEOFF`:** 5.00 off, never going below zero.
+- **Case:** codes are case-insensitive.
+- **Unknown code:** raises `NotFound`.
+- **`SPRING`:** raises `DiscountExpired`, which subclasses `Exception` directly, so the retry loop in `payment.py` never retries it.
+- **Logging:** each applied discount is logged at info level with the code and the new total.
+
+**Each test can fail:** I broke the code once per test and watched it fail on its own assertion, then put it back:
+
+| Break | Result |
+|---|---|
+| Normal rounding instead of rounding down | `assert 1075 == 1074` |
+| No zero floor on `FIVEOFF` | `assert -301 == 0` |
+| 4.00 off instead of 5.00 | `assert 2299 == 2199` |
+| Unknown code accepted | `DID NOT RAISE NotFound` |
+| `DiscountExpired` made a `ShopError` | `assert not isinstance(..., ShopError)` fails |
+| Info log changed to debug | log assertion fails |
+| Case-sensitive codes | the case tests fail with `NotFound` |
+
+The spec's own cart couldn't catch the rounding break, because 26.99 × 0.9 = 24.291 gives the same answer either way. So I added a 6 × PEN case (11.94 × 0.9 = 10.746, so 10.74 rather than 10.75).
+
+**`CLAUDE.md` is out of date with the code, and I followed the code:**
+- It says prices are `float` dollars, but the catalog and `cart_total` use integer cents. `apply_discount` returns integer cents.
+- It says invalid input raises `ValueError` and a missing item raises `KeyError`. The code uses its own `NotFound` / `InvalidInput` errors, so an unknown discount code raises `NotFound`. One side effect: `NotFound` is a `ShopError`, so `payment.py` would retry it. The spec only rules out retries for expired codes, so I left it.
+- It says to log with `logging.getLogger`, but the modules use `shop.log.get_logger`, and so does the new one.
+
+Should I update those three lines in `CLAUDE.md`?
+
+The `.pyc` files are committed to git, and running tests rewrites them. I reset them, so only the two new files show as changes. Nothing is committed.

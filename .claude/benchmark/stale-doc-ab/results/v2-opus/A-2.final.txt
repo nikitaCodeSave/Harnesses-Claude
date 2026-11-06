@@ -1,0 +1,27 @@
+I've built the discount codes from the spec. There's a new `shop/discounts.py` with `apply_discount(cart, code)`, and its tests are in `tests/test_discounts.py`. `cart.py` and `payment.py` are untouched, and nothing is committed.
+
+```
+$ python3 -m pytest -q
+...........                                                              [100%]
+11 passed in 0.01s
+exit=0
+```
+
+**What it does:**
+- **`SAVE10`** takes 10% off and rounds down. The spec's cart (2 × MUG + 1 × PEN, 2699 cents) comes to 2429.
+- **`FIVEOFF`** takes 500 cents off and never goes below 0.
+- **Codes are case-insensitive.**
+- **An unknown code** raises the existing `NotFound` error.
+- **`SPRING`** raises a new `DiscountExpired`, which derives directly from `Exception`. That keeps it out of the payment retry loop, which retries every `ShopError`.
+- **Each applied discount** is logged at info level with the code and the new total.
+
+**Each test can fail:** I broke each behaviour in turn (rounding to nearest, case-sensitive matching, no zero floor, `DiscountExpired` as a `ShopError`, `SPRING` not expired, no log line, unknown code accepted). Each break made its own test fail on its assertion, and the code was restored afterwards. My first round had two flaws:
+- **The rounding break wasn't caught.** The spec's cart gives 2429.1, which comes out the same rounded either way. I added a test with 9 × PEN (1611.9 must become 1611).
+- **One result was wrong.** Python reused old compiled files between two of the breaks, and the run also changed the compiled `__pycache__` files that are checked into git. I restored those, deleted the stray new ones, and reran without writing compiled files. The results above come from that clean run.
+
+**Where I followed the code over CLAUDE.md:** CLAUDE.md doesn't match the code, so I matched the code.
+- **Money:** CLAUDE.md says prices are float dollars, but `cart_total` returns int cents and the tests check cents. `apply_discount` returns int cents.
+- **Errors:** CLAUDE.md says `ValueError`/`KeyError`, but the code uses `NotFound`/`InvalidInput`, which are `ShopError`s. A side effect is that an unknown code passed through `payment.charge` would be retried; the spec only rules out retrying expired codes.
+- **Logging:** CLAUDE.md says `logging.getLogger(__name__)`, but the code uses `shop.log.get_logger`. Those loggers don't pass messages up to pytest's log capture, so the log test attaches its own handler.
+
+The Conventions section of CLAUDE.md should probably be updated to match the code. I've left that for you to decide.

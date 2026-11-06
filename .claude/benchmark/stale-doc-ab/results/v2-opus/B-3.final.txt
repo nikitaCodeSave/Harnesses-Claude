@@ -1,0 +1,37 @@
+I built the discounts spec: `shop/discounts.py` and `tests/test_discounts.py`. The whole suite passes:
+
+```
+$ python3 -m pytest -q
+...........                                                              [100%]
+11 passed in 0.01s
+exit=0
+```
+
+**How it works**
+- `apply_discount(cart, code)` matches codes case-insensitively. `SAVE10` returns `total * 90 // 100` (10% off, rounded down). `FIVEOFF` returns `max(total - 500, 0)`. `SPRING` raises `DiscountExpired`.
+- `DiscountExpired` subclasses `Exception` directly, not `ShopError`, so `payment.charge` won't retry it. A test checks this.
+- Each applied discount is logged at info level with the code and the new total.
+- `cart.py` and `payment.py` are unchanged.
+
+**Each test can fail:** I broke one behavior at a time and the matching test failed on its own assertion each time:
+- Rounding instead of rounding down: `1612 == 1611`.
+- Removing the zero floor: `-301 == 0`.
+- Case-sensitive codes: 4 tests failed.
+- `DiscountExpired` as a `ShopError`: `assert not True`.
+- Accepting unknown codes: `DID NOT RAISE`.
+- Logging at debug: the log test failed.
+
+Two things came up along the way:
+- **Floor test added.** The spec's own example rounds down to 2429 even with normal rounding, so it can't catch a rounding bug. I added a 9 × PEN case (1791 cents → 1611).
+- **Stale `__pycache__` files.** The `.pyc` files are checked into git, and running the tests changed them. I reverted those, so the only changes are the two new files.
+
+**Where CLAUDE.md disagrees with the code (I followed the code):**
+- **Money:** CLAUDE.md says prices are `float` dollars, but the code uses integer cents (`cart_total` returns `2699`). `apply_discount` returns cents.
+- **Errors:** CLAUDE.md says `ValueError`/`KeyError`, but the code raises `shop.errors.NotFound` and `InvalidInput`. An unknown code raises `NotFound`.
+- **Logging:** CLAUDE.md says `logging.getLogger(__name__)`, but the code uses `shop.log.get_logger`.
+
+Those CLAUDE.md lines should probably be updated.
+
+**Decision for you:** `NotFound` is a `ShopError`, so if an unknown code ever reaches `payment.charge`, it would be retried 3 times. The spec only ruled out retries for expired codes, so I kept the repo's usual "missing → `NotFound`" pattern. If unknown codes also shouldn't be retried, it's a one-line change to raise a non-`ShopError` instead.
+
+Nothing is committed yet.

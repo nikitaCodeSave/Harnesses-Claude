@@ -1,0 +1,45 @@
+I built the discount codes from the spec. They're in `shop/discounts.py`, with tests in `tests/test_discounts.py`, and the whole suite passes:
+
+```
+$ python3 -m pytest -q
+...........                                                              [100%]
+11 passed in 0.01s
+exit=0
+```
+
+**What it does**
+- `apply_discount(cart, code)` returns the discounted total. Codes are case-insensitive.
+- `SAVE10` takes 10% off and rounds down: the spec's 2 × MUG + 1 × PEN cart goes from 2699 to 2429.
+- `FIVEOFF` takes 5.00 off and never goes below zero.
+- `SPRING` raises `DiscountExpired`, which derives directly from `Exception`. Since it isn't a `ShopError`, `payment.charge` won't retry it.
+- An unknown code raises an error.
+- Each applied discount is logged at info level with the code and the new total.
+- I didn't change `cart.py` or `payment.py`.
+
+**Each test can fail:** I broke each behaviour once and restored the file afterwards. Every break failed the test meant to catch it, on that test's own check:
+
+| Break | Failure |
+|---|---|
+| round instead of floor | `assert 896 == 895` |
+| no zero floor | `assert -301 == 0` |
+| case-sensitive lookup | `NotFound: no discount code 'save10'` (and the other mixed-case tests) |
+| unknown code accepted | `DID NOT RAISE NotFound` |
+| `DiscountExpired(NotFound)` | `assert not isinstance(..., ShopError)` |
+| `log.info` → `log.debug` | no info record captured |
+
+Two things I fixed during that check:
+- At first, the round-down test couldn't tell rounding down from rounding to nearest, because 2429.1 gives the same answer both ways. I added a second test using 5 × PEN (995 → 895.5), which the table above shows failing.
+- My first run of these checks showed stale results because Python reused old compiled files. I reran without them, and the table comes from that clean run.
+
+**Where I followed the code instead of `CLAUDE.md`:** `CLAUDE.md` is out of date on three points, and I went with what the code and existing tests actually do:
+- **Money:** totals are integer cents, not float dollars, so `apply_discount` returns an `int` (e.g. `2429`). The existing test `test_total_is_integer_cents` relies on this.
+- **Errors:** an unknown code raises `shop.errors.NotFound`, like an unknown product does, not `KeyError`.
+- **Logging:** I used `shop.log.get_logger`, which the other modules use, not `logging.getLogger` directly.
+
+Because `NotFound` is a `ShopError`, `payment.charge` would retry an unknown code. The spec only rules out retrying expired codes, so I left that as it is.
+
+**Worth deciding:**
+- Should `CLAUDE.md` be updated to match the code? I didn't touch it.
+- Python's compiled `__pycache__/*.pyc` files are committed in git, and test runs modify them. I reset the existing ones, but the run also created two new untracked ones for the discounts files. You may want to remove them from git and ignore them.
+
+I haven't committed anything.

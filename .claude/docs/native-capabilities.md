@@ -44,8 +44,12 @@ that version, not a re-check at the stamp.
   default and the per-project `autoMemoryEnabled` setting.
 - **Models:** v2.1.311 · 2026-10-28, from the changelog only (Sonnet 5.5, Haiku 5.5,
   `ultrathink`); platform model pages last read 2026-09-22.
-- **Approaches:** 2026-10-28 — `external-sources.md` blocks 1, 2, 4, 5 (two first-source passes)
-  and `benchmark/pipeline-ab/RESULTS.md`.
+- **Approaches:** 2026-11-06 — `external-sources.md` blocks 1–5, slice 2026-10-23 → 2026-11-06
+  (three research-agent passes: first-party, practitioners and vendors, arXiv; second check
+  against first sources for the new T1 entries, six Thoughtworks Radar Vol 35 blips, ten arXiv
+  abstracts, CE #1933, the GitHub changelog). The previous pass (2026-10-28) covered blocks 1, 2,
+  4, 5 and `benchmark/pipeline-ab/RESULTS.md`. This pass covered the Approaches axis only — the
+  CC primitives stamp above was not re-grounded (live `claude --version` was 2.1.317).
 
 Trust legend: **[FP]** first-party docs (code.claude.com / platform.claude.com / anthropic.com),
 **[BLOG]** Anthropic blog. Everything below is usable on the CLI subscription (Max/Team/Pro/

@@ -1,0 +1,29 @@
+I've built `shop/discounts.py` as the spec describes, with its tests in `tests/test_discounts.py`. The whole suite passes:
+
+```
+$ python3 -m pytest -q -p no:cacheprovider
+...........                                                              [100%]
+11 passed in 0.01s
+exit 0
+```
+
+**CLAUDE.md is out of date in three places, so I followed the code:**
+- **Money:** CLAUDE.md says prices and totals are `float` dollars, but the code uses `int` cents (`cart_total` returns `2699`). `apply_discount` therefore returns `int` cents, `FIVEOFF` takes off 500, and `SAVE10` uses `total * 9 // 10`, which keeps the maths in whole cents.
+- **Errors:** CLAUDE.md says `ValueError` and `KeyError`, but the code raises `InvalidInput` and `NotFound`, both from `ShopError`. An unknown discount code raises `NotFound`, like an unknown product does. One side effect: `payment.py` would retry an unknown code like any other `NotFound`. The spec only rules out retrying expired codes, so I left it that way.
+- **Logging:** CLAUDE.md says to use `logging.getLogger(__name__)`, but the code uses `shop.log.get_logger`, so I used that.
+
+It would be worth updating CLAUDE.md to match.
+
+**As the spec asks:**
+- `DiscountExpired` derives directly from `Exception`, not `ShopError`, so `payment.py` never retries it.
+- Codes are case-insensitive.
+- Each applied discount is logged at info level with the code and the new total.
+- `cart.py` and `payment.py` are unchanged.
+
+**Every new test can fail:** I broke each behaviour one at a time, and each time a test failed on its own assertion. The breaks were: rounding instead of flooring, no zero floor on `FIVEOFF`, case-sensitive codes, `DiscountExpired` deriving from `ShopError`, accepting unknown codes, and logging at debug. The first rounding test didn't catch the rounding break, because 2429.1 gives the same answer either way. I added a 5 × PEN case (895.5 has to become 895, not 896), and that one fails as it should.
+
+**Two things you might trip over:**
+- **Info logs are dropped:** the shop loggers have no level set, so they inherit WARNING and drop every info message, including the existing ones in `cart.py`. The logging test sets INFO on its logger just for that test. Production setup will need to set the level for these logs to show up.
+- **Committed `.pyc` files:** they're committed under `__pycache__/`. A stale cache once made a broken version look like it passed, so I ran with bytecode caching off and reset those files. Consider adding `__pycache__/` to `.gitignore`.
+
+Nothing is committed; the only changes are the two new files.
