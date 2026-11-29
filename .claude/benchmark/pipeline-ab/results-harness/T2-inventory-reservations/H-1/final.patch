@@ -1,0 +1,868 @@
+diff --git a/README.md b/README.md
+index e6e795d..1b2ae9b 100644
+--- a/README.md
++++ b/README.md
+@@ -9,13 +9,26 @@ persistence is an in-memory repository behind a small interface.
+   append-only `Ledger`; never stored. Only receipts, adjustments (counts,
+   write-offs) and shipments write to the ledger.
+ - **Allocated** — units promised to `PLACED` orders that have not shipped yet.
+-- **Available** — `on_hand - allocated`, floored at zero. This is what new
+-  orders may take.
++- **Held** — units in `ACTIVE` reservations whose `expires_at` has not been
++  reached. Holds never touch the ledger.
++- **Available** — `on_hand - allocated - held`, floored at zero. This is what
++  new orders and new holds may take.
+ 
+ Order lifecycle: `place_order` (allocates, all lines or nothing) →
+ `ship_order` (writes `SHIPMENT` ledger entries) or `cancel_order` (releases
+ the allocation).
+ 
++Reservation lifecycle: `reserve` (holds, *partial*: each line takes what is
++available up to the request; `InsufficientStock` only if no line gets
++anything) → `confirm_reservation` (becomes a `PLACED` order for exactly the
++held units) or `release_reservation`. An `ACTIVE` hold becomes `EXPIRED` from
++`expires_at` onward (default 20 minutes, `reservation_ttl=` on the service).
++Expiry is evaluated against the clock on read — there is no sweep job.
++`reserve` takes an idempotency key: a retry with the same request returns the
++original reservation as it is now; a different request under a used key is an
++`IdempotencyConflict`. Keys are global and never reused. Confirm and release
++are retry-safe as well. Full rules: `docs/specs/stock-reservations.md`.
++
+ ## Conventions
+ 
+ - All time comes from an injected `Clock` (`FixedClock` in tests). Never call
+diff --git a/docs/specs/stock-reservations.md b/docs/specs/stock-reservations.md
+new file mode 100644
+index 0000000..0722dac
+--- /dev/null
++++ b/docs/specs/stock-reservations.md
+@@ -0,0 +1,79 @@
++# Stock reservations
++
++## What and why
++
++Checkout holds stock for a cart before payment, then either confirms the hold
++into an order or releases it. Holds nobody confirms lapse on their own. The
++cart service retries, so `reserve` takes an idempotency key and repeating a
++call is safe.
++
++## Interface (fixed by the owner, verbatim)
++
++- `InventoryService.reserve(warehouse: str, items: dict[str, int], idempotency_key: str) -> Reservation`
++- `InventoryService.confirm_reservation(reservation_id: str) -> Order`
++- `InventoryService.release_reservation(reservation_id: str) -> Reservation`
++- `InventoryService.get_reservation(reservation_id: str) -> Reservation`
++- `InventoryService.available(sku, warehouse)` must take holds into account.
++- `inventory.models`: dataclass `Reservation` with `reservation_id: str`, `warehouse: str`, `items: dict[str, int]` (units held per SKU), `status: ReservationStatus`, `expires_at: datetime`, `order_id: str | None`; enum `ReservationStatus` with members `ACTIVE`, `CONFIRMED`, `RELEASED`, `EXPIRED`.
++- `inventory.errors`: new `ReservationNotFound`, `ReservationExpired`, `InvalidReservationState`, `IdempotencyConflict` (all subclass `InventoryError`); reuse the existing errors where they fit.
++- Time comes only from the injected clock. There is no background job: expiry must take effect without anyone calling a sweep.
++- `InventoryService(repository, ledger, clock)` keeps working as is.
++
++Added by this spec: `InventoryService.held(sku, warehouse) -> int` and an
++optional keyword `reservation_ttl: timedelta` on the constructor.
++
++## Acceptance criteria
++
++Reserve
++- [ ] A hold lasts 20 minutes by default: `expires_at = clock.now() + reservation_ttl`.
++- [ ] Each line holds `min(requested, available)`; a line with nothing available is left out of `items`.
++- [ ] If no line can hold anything, `InsufficientStock` is raised and nothing is created (no reservation, no key, no id consumed).
++- [ ] Input is validated like `place_order`: `UnknownWarehouse`, `UnknownSku`, `InvalidQuantity`, `InvalidOrder` for empty items.
++- [ ] `held(sku, wh)` is the sum of units in live `ACTIVE` holds; `available = max(0, on_hand - allocated - held)`; `place_order` and later `reserve` calls see that.
++
++Idempotency
++- [ ] Same key, same warehouse and same *requested* items -> the original reservation in its current state (any status); `expires_at` does not move; no stock is touched.
++- [ ] Same key, different warehouse or requested items -> `IdempotencyConflict`.
++- [ ] Keys are global across warehouses and are never reusable, even after the hold ended.
++- [ ] A failed `reserve` leaves no trace, so a retry is evaluated afresh.
++
++Expiry
++- [ ] An `ACTIVE` hold is `EXPIRED` from `expires_at` onward, that instant included, without any sweep.
++- [ ] Expired holds stay retrievable with status `EXPIRED` and no longer count in `held`/`available`.
++- [ ] Only `ACTIVE` holds expire; `CONFIRMED`/`RELEASED` keep their status.
++
++Confirm
++- [ ] Confirming a live hold creates a `PLACED` order for exactly the held units, `placed_at` = confirm time; reservation becomes `CONFIRMED` with `order_id` set.
++- [ ] Confirming does not re-check availability (the hold was a promise), even if a write-off shrank on-hand.
++- [ ] Confirming a `CONFIRMED` hold returns the same order and creates nothing, also after `expires_at`.
++- [ ] Confirming an expired hold -> `ReservationExpired`; a `RELEASED` hold -> `InvalidReservationState`.
++
++Release
++- [ ] Releasing an `ACTIVE` hold -> `RELEASED`, units available again.
++- [ ] Releasing a `RELEASED` or expired hold is a no-op returning it unchanged.
++- [ ] Releasing a `CONFIRMED` hold -> `InvalidReservationState`.
++
++Lookup
++- [ ] Unknown reservation id -> `ReservationNotFound` (get, confirm, release).
++
++## Decisions
++
++| Decision | Why | Chosen over |
++|---|---|---|
++| Default TTL 20 min, overridable via `reservation_ttl` kwarg | Owner's business rule; kwarg keeps the 3-arg constructor working | 15 min; fixed constant |
++| Expired at `now >= expires_at` | Owner: that instant included | `now > expires_at` |
++| Expiry computed on read from the clock | No background job allowed | A sweep method |
++| Partial reserve, per line up to available | Owner's business rule | All-or-nothing like `place_order` |
++| Idempotent replay returns current state, never moves `expires_at`, compares *requested* items | Retries must not extend holds or flip to conflict because of partial fill | Comparing held items; refreshing the hold |
++| Keys not reusable after the hold ended | Owner: a late retry must not create a second hold | Reusable after release/expiry |
++| Second confirm returns the same order | Makes confirm retry-safe too | `InvalidReservationState` |
++| Release of released/expired is a no-op | Stock is already free; retry-safe | Raising |
++| Confirm doesn't re-check stock | Matches how `adjust` treats placed orders | `InsufficientStock` on confirm |
++| `allocated` stays orders-only; new `held()` | Keeps existing report/test meaning | Folding holds into `allocated` |
++| No `held` column in `stock_report` | Keeps `StockRow` unchanged for positional callers | Adding a 5th field |
++
++## Non-goals
++
++- No sweep/background job, no persistence beyond the in-memory repository.
++- No partial confirm/release of a hold, no extending a hold.
++- No change to `StockRow` / `stock_report` columns.
+diff --git a/src/inventory/__init__.py b/src/inventory/__init__.py
+index 895d2d1..60204c9 100644
+--- a/src/inventory/__init__.py
++++ b/src/inventory/__init__.py
+@@ -9,15 +9,18 @@ from .models import (
+     OrderLine,
+     OrderStatus,
+     Product,
++    Reservation,
++    ReservationStatus,
+     Warehouse,
+ )
+ from .repository import InMemoryRepository
+-from .service import InventoryService
++from .service import DEFAULT_RESERVATION_TTL, InventoryService
+ 
+ __all__ = [
+     "Adjustment",
+     "AdjustmentReason",
+     "Clock",
++    "DEFAULT_RESERVATION_TTL",
+     "FixedClock",
+     "InMemoryRepository",
+     "InventoryService",
+@@ -26,5 +29,7 @@ __all__ = [
+     "OrderLine",
+     "OrderStatus",
+     "Product",
++    "Reservation",
++    "ReservationStatus",
+     "Warehouse",
+ ]
+diff --git a/src/inventory/__pycache__/__init__.cpython-312.pyc b/src/inventory/__pycache__/__init__.cpython-312.pyc
+new file mode 100644
+index 0000000..8b4aa9b
+Binary files /dev/null and b/src/inventory/__pycache__/__init__.cpython-312.pyc differ
+diff --git a/src/inventory/__pycache__/clock.cpython-312.pyc b/src/inventory/__pycache__/clock.cpython-312.pyc
+new file mode 100644
+index 0000000..8274bb7
+Binary files /dev/null and b/src/inventory/__pycache__/clock.cpython-312.pyc differ
+diff --git a/src/inventory/__pycache__/errors.cpython-312.pyc b/src/inventory/__pycache__/errors.cpython-312.pyc
+new file mode 100644
+index 0000000..1250327
+Binary files /dev/null and b/src/inventory/__pycache__/errors.cpython-312.pyc differ
+diff --git a/src/inventory/__pycache__/ledger.cpython-312.pyc b/src/inventory/__pycache__/ledger.cpython-312.pyc
+new file mode 100644
+index 0000000..1650065
+Binary files /dev/null and b/src/inventory/__pycache__/ledger.cpython-312.pyc differ
+diff --git a/src/inventory/__pycache__/models.cpython-312.pyc b/src/inventory/__pycache__/models.cpython-312.pyc
+new file mode 100644
+index 0000000..d0ad936
+Binary files /dev/null and b/src/inventory/__pycache__/models.cpython-312.pyc differ
+diff --git a/src/inventory/__pycache__/reports.cpython-312.pyc b/src/inventory/__pycache__/reports.cpython-312.pyc
+new file mode 100644
+index 0000000..b29df1b
+Binary files /dev/null and b/src/inventory/__pycache__/reports.cpython-312.pyc differ
+diff --git a/src/inventory/__pycache__/repository.cpython-312.pyc b/src/inventory/__pycache__/repository.cpython-312.pyc
+new file mode 100644
+index 0000000..9a656ea
+Binary files /dev/null and b/src/inventory/__pycache__/repository.cpython-312.pyc differ
+diff --git a/src/inventory/__pycache__/service.cpython-312.pyc b/src/inventory/__pycache__/service.cpython-312.pyc
+new file mode 100644
+index 0000000..0dc48c5
+Binary files /dev/null and b/src/inventory/__pycache__/service.cpython-312.pyc differ
+diff --git a/src/inventory/errors.py b/src/inventory/errors.py
+index acdaf96..445fcf3 100644
+--- a/src/inventory/errors.py
++++ b/src/inventory/errors.py
+@@ -59,3 +59,34 @@ class InvalidOrderState(InventoryError):
+         self.order_id = order_id
+         self.status = status
+         self.action = action
++
++
++class ReservationNotFound(InventoryError):
++    def __init__(self, reservation_id: str) -> None:
++        super().__init__(f"reservation {reservation_id!r} not found")
++        self.reservation_id = reservation_id
++
++
++class ReservationExpired(InventoryError):
++    def __init__(self, reservation_id: str, expires_at: object) -> None:
++        super().__init__(f"reservation {reservation_id!r} expired at {expires_at}")
++        self.reservation_id = reservation_id
++        self.expires_at = expires_at
++
++
++class InvalidReservationState(InventoryError):
++    def __init__(self, reservation_id: str, status: object, action: str) -> None:
++        super().__init__(f"cannot {action} reservation {reservation_id!r} in status {status}")
++        self.reservation_id = reservation_id
++        self.status = status
++        self.action = action
++
++
++class IdempotencyConflict(InventoryError):
++    """The idempotency key was already used for a different request."""
++
++    def __init__(self, idempotency_key: str) -> None:
++        super().__init__(
++            f"idempotency key {idempotency_key!r} was already used for a different request"
++        )
++        self.idempotency_key = idempotency_key
+diff --git a/src/inventory/models.py b/src/inventory/models.py
+index bd885d5..272a7a5 100644
+--- a/src/inventory/models.py
++++ b/src/inventory/models.py
+@@ -51,6 +51,38 @@ class Order:
+         return sum(line.quantity for line in self.lines if line.sku == sku)
+ 
+ 
++class ReservationStatus(Enum):
++    ACTIVE = "active"
++    CONFIRMED = "confirmed"
++    RELEASED = "released"
++    EXPIRED = "expired"
++
++
++@dataclass
++class Reservation:
++    """A time-limited hold on stock for a cart, in a single warehouse.
++
++    ``items`` are the units actually held per SKU, which may be fewer than
++    were requested. An ACTIVE hold counts against availability until it is
++    confirmed into an order, released, or reaches ``expires_at``.
++    """
++
++    reservation_id: str
++    warehouse: str
++    items: dict[str, int]
++    status: ReservationStatus
++    expires_at: datetime
++    order_id: str | None = None
++
++
++@dataclass(frozen=True)
++class ReservationRequest:
++    """What a ``reserve`` call asked for; compared on idempotent retries."""
++
++    warehouse: str
++    items: frozenset[tuple[str, int]]
++
++
+ class AdjustmentReason(Enum):
+     RECEIPT = "receipt"
+     ADJUSTMENT = "adjustment"
+diff --git a/src/inventory/repository.py b/src/inventory/repository.py
+index 3f1b66d..06c2684 100644
+--- a/src/inventory/repository.py
++++ b/src/inventory/repository.py
+@@ -2,8 +2,21 @@
+ 
+ from __future__ import annotations
+ 
+-from .errors import DuplicateEntity, OrderNotFound, UnknownSku, UnknownWarehouse
+-from .models import Order, OrderStatus, Product, Warehouse
++from .errors import (
++    DuplicateEntity,
++    OrderNotFound,
++    ReservationNotFound,
++    UnknownSku,
++    UnknownWarehouse,
++)
++from .models import (
++    Order,
++    OrderStatus,
++    Product,
++    Reservation,
++    ReservationRequest,
++    Warehouse,
++)
+ 
+ 
+ class InMemoryRepository:
+@@ -12,6 +25,10 @@ class InMemoryRepository:
+         self._warehouses: dict[str, Warehouse] = {}
+         self._orders: dict[str, Order] = {}
+         self._order_seq = 0
++        self._reservations: dict[str, Reservation] = {}
++        self._reservation_seq = 0
++        # idempotency key -> (request it was first used for, reservation id)
++        self._idempotency: dict[str, tuple[ReservationRequest, str]] = {}
+ 
+     # -- catalogue -------------------------------------------------------
+     def add_product(self, product: Product) -> None:
+@@ -62,3 +79,44 @@ class InMemoryRepository:
+             if (warehouse is None or o.warehouse == warehouse)
+             and (status is None or o.status is status)
+         ]
++
++    # -- reservations ----------------------------------------------------
++    def next_reservation_id(self) -> str:
++        self._reservation_seq += 1
++        return f"RES-{self._reservation_seq:04d}"
++
++    def add_reservation(
++        self, reservation: Reservation, idempotency_key: str, request: ReservationRequest
++    ) -> None:
++        """Store a new reservation and bind its idempotency key to it."""
++        if idempotency_key in self._idempotency:
++            raise DuplicateEntity("idempotency key", idempotency_key)
++        if reservation.reservation_id in self._reservations:
++            raise DuplicateEntity("reservation", reservation.reservation_id)
++        self._reservations[reservation.reservation_id] = reservation
++        self._idempotency[idempotency_key] = (request, reservation.reservation_id)
++
++    def find_by_idempotency_key(
++        self, idempotency_key: str
++    ) -> tuple[ReservationRequest, Reservation] | None:
++        entry = self._idempotency.get(idempotency_key)
++        if entry is None:
++            return None
++        request, reservation_id = entry
++        return request, self._reservations[reservation_id]
++
++    def save_reservation(self, reservation: Reservation) -> None:
++        self._reservations[reservation.reservation_id] = reservation
++
++    def get_reservation(self, reservation_id: str) -> Reservation:
++        try:
++            return self._reservations[reservation_id]
++        except KeyError:
++            raise ReservationNotFound(reservation_id) from None
++
++    def reservations(self, warehouse: str | None = None) -> list[Reservation]:
++        return [
++            r
++            for r in self._reservations.values()
++            if warehouse is None or r.warehouse == warehouse
++        ]
+diff --git a/src/inventory/service.py b/src/inventory/service.py
+index 10e2ee4..e013448 100644
+--- a/src/inventory/service.py
++++ b/src/inventory/service.py
+@@ -3,31 +3,61 @@
+ from __future__ import annotations
+ 
+ from collections.abc import Mapping
++from datetime import timedelta
+ 
+ from .clock import Clock
+ from .errors import (
++    IdempotencyConflict,
+     InsufficientStock,
+     InvalidOrder,
+     InvalidOrderState,
+     InvalidQuantity,
++    InvalidReservationState,
++    ReservationExpired,
+ )
+ from .ledger import Ledger
+-from .models import Adjustment, AdjustmentReason, Order, OrderLine, OrderStatus
++from .models import (
++    Adjustment,
++    AdjustmentReason,
++    Order,
++    OrderLine,
++    OrderStatus,
++    Reservation,
++    ReservationRequest,
++    ReservationStatus,
++)
+ from .repository import InMemoryRepository
+ 
++DEFAULT_RESERVATION_TTL = timedelta(minutes=20)
++
+ 
+ class InventoryService:
+     """Stock bookkeeping per (SKU, warehouse).
+ 
+     * on-hand   -- physical units, derived from the ledger;
+     * allocated -- units promised to PLACED orders (not yet shipped);
+-    * available -- what can still be promised: on-hand minus allocated.
++    * held      -- units in ACTIVE reservations that have not expired yet;
++    * available -- what can still be promised: on-hand minus allocated minus held.
++
++    Reservations expire on read: an ACTIVE hold whose ``expires_at`` has been
++    reached (by the injected clock) is treated as, and recorded as, EXPIRED the
++    next time anything looks at it. No sweep is needed.
+     """
+ 
+-    def __init__(self, repository: InMemoryRepository, ledger: Ledger, clock: Clock) -> None:
++    def __init__(
++        self,
++        repository: InMemoryRepository,
++        ledger: Ledger,
++        clock: Clock,
++        *,
++        reservation_ttl: timedelta = DEFAULT_RESERVATION_TTL,
++    ) -> None:
++        if reservation_ttl <= timedelta(0):
++            raise ValueError("reservation_ttl must be positive")
+         self._repo = repository
+         self._ledger = ledger
+         self._clock = clock
++        self._reservation_ttl = reservation_ttl
+ 
+     # -- queries ---------------------------------------------------------
+     def on_hand(self, sku: str, warehouse: str) -> int:
+@@ -41,9 +71,23 @@ class InventoryService:
+             for order in self._repo.orders(warehouse=warehouse, status=OrderStatus.PLACED)
+         )
+ 
++    def held(self, sku: str, warehouse: str) -> int:
++        """Units held by live (ACTIVE, unexpired) reservations."""
++        self._check_location(sku, warehouse)
++        return sum(
++            reservation.items.get(sku, 0)
++            for reservation in self._repo.reservations(warehouse=warehouse)
++            if self._settle(reservation).status is ReservationStatus.ACTIVE
++        )
++
+     def available(self, sku: str, warehouse: str) -> int:
+-        """Units that can still be promised. Never negative."""
+-        return max(0, self.on_hand(sku, warehouse) - self.allocated(sku, warehouse))
++        """Units that can still be promised or held. Never negative."""
++        return max(
++            0,
++            self.on_hand(sku, warehouse)
++            - self.allocated(sku, warehouse)
++            - self.held(sku, warehouse),
++        )
+ 
+     # -- physical movements ---------------------------------------------
+     def receive(self, sku: str, warehouse: str, quantity: int, ref: str | None = None) -> Adjustment:
+@@ -73,15 +117,7 @@ class InventoryService:
+             free = self.available(sku, warehouse)
+             if quantity > free:
+                 raise InsufficientStock(sku, warehouse, quantity, free)
+-        order = Order(
+-            order_id=self._repo.next_order_id(),
+-            warehouse=warehouse,
+-            lines=tuple(OrderLine(sku, qty) for sku, qty in wanted.items()),
+-            status=OrderStatus.PLACED,
+-            placed_at=self._clock.now(),
+-        )
+-        self._repo.save_order(order)
+-        return order
++        return self._create_order(warehouse, wanted)
+ 
+     def ship_order(self, order_id: str) -> Order:
+         order = self._repo.get_order(order_id)
+@@ -111,7 +147,110 @@ class InventoryService:
+         self._repo.save_order(order)
+         return order
+ 
++    # -- reservations ----------------------------------------------------
++    def reserve(
++        self, warehouse: str, items: Mapping[str, int], idempotency_key: str
++    ) -> Reservation:
++        """Hold stock for a cart until it is confirmed, released or expires.
++
++        Partial: each line holds as many units as are available, up to what
++        was asked; lines with nothing available are left out. Raises
++        ``InsufficientStock`` (and creates nothing) only if no line can hold
++        anything.
++
++        Retrying with the same ``idempotency_key`` and the same request
++        returns the original reservation in its current state; a different
++        request under a used key raises ``IdempotencyConflict``.
++        """
++        wanted = self._validate_items(warehouse, items)
++        request = ReservationRequest(warehouse, frozenset(wanted.items()))
++
++        existing = self._repo.find_by_idempotency_key(idempotency_key)
++        if existing is not None:
++            original_request, reservation = existing
++            if original_request != request:
++                raise IdempotencyConflict(idempotency_key)
++            return self._settle(reservation)
++
++        held: dict[str, int] = {}
++        for sku, quantity in wanted.items():
++            take = min(quantity, self.available(sku, warehouse))
++            if take > 0:
++                held[sku] = take
++        if not held:
++            sku, quantity = next(iter(wanted.items()))
++            raise InsufficientStock(sku, warehouse, quantity, 0)
++
++        reservation = Reservation(
++            reservation_id=self._repo.next_reservation_id(),
++            warehouse=warehouse,
++            items=held,
++            status=ReservationStatus.ACTIVE,
++            expires_at=self._clock.now() + self._reservation_ttl,
++        )
++        self._repo.add_reservation(reservation, idempotency_key, request)
++        return reservation
++
++    def get_reservation(self, reservation_id: str) -> Reservation:
++        return self._settle(self._repo.get_reservation(reservation_id))
++
++    def confirm_reservation(self, reservation_id: str) -> Order:
++        """Turn a live hold into a PLACED order for exactly the held units.
++
++        Confirming an already confirmed reservation returns its order again.
++        """
++        reservation = self.get_reservation(reservation_id)
++        status = reservation.status
++        if status is ReservationStatus.CONFIRMED:
++            if reservation.order_id is None:
++                raise InvalidReservationState(reservation_id, status, "confirm (no order)")
++            return self._repo.get_order(reservation.order_id)
++        if status is ReservationStatus.EXPIRED:
++            raise ReservationExpired(reservation_id, reservation.expires_at)
++        if status is not ReservationStatus.ACTIVE:
++            raise InvalidReservationState(reservation_id, status, "confirm")
++        # The units are already held, so no availability check: the hold
++        # becomes an allocation one-for-one, even if a write-off shrank on-hand.
++        order = self._create_order(reservation.warehouse, reservation.items)
++        reservation.status = ReservationStatus.CONFIRMED
++        reservation.order_id = order.order_id
++        self._repo.save_reservation(reservation)
++        return order
++
++    def release_reservation(self, reservation_id: str) -> Reservation:
++        """Give held units back. Releasing a released or expired hold is a no-op."""
++        reservation = self.get_reservation(reservation_id)
++        status = reservation.status
++        if status in (ReservationStatus.RELEASED, ReservationStatus.EXPIRED):
++            return reservation
++        if status is not ReservationStatus.ACTIVE:
++            raise InvalidReservationState(reservation_id, status, "release")
++        reservation.status = ReservationStatus.RELEASED
++        self._repo.save_reservation(reservation)
++        return reservation
++
+     # -- helpers ---------------------------------------------------------
++    def _settle(self, reservation: Reservation) -> Reservation:
++        """Record expiry of an ACTIVE hold whose time is up. Only ACTIVE holds expire."""
++        if (
++            reservation.status is ReservationStatus.ACTIVE
++            and self._clock.now() >= reservation.expires_at
++        ):
++            reservation.status = ReservationStatus.EXPIRED
++            self._repo.save_reservation(reservation)
++        return reservation
++
++    def _create_order(self, warehouse: str, quantities: Mapping[str, int]) -> Order:
++        order = Order(
++            order_id=self._repo.next_order_id(),
++            warehouse=warehouse,
++            lines=tuple(OrderLine(sku, qty) for sku, qty in quantities.items()),
++            status=OrderStatus.PLACED,
++            placed_at=self._clock.now(),
++        )
++        self._repo.save_order(order)
++        return order
++
+     def _check_location(self, sku: str, warehouse: str) -> None:
+         self._repo.get_warehouse(warehouse)
+         self._repo.get_product(sku)
+diff --git a/tests/__pycache__/conftest.cpython-312-pytest-9.0.1.pyc b/tests/__pycache__/conftest.cpython-312-pytest-9.0.1.pyc
+new file mode 100644
+index 0000000..4a12834
+Binary files /dev/null and b/tests/__pycache__/conftest.cpython-312-pytest-9.0.1.pyc differ
+diff --git a/tests/__pycache__/test_ledger.cpython-312-pytest-9.0.1.pyc b/tests/__pycache__/test_ledger.cpython-312-pytest-9.0.1.pyc
+new file mode 100644
+index 0000000..6472799
+Binary files /dev/null and b/tests/__pycache__/test_ledger.cpython-312-pytest-9.0.1.pyc differ
+diff --git a/tests/__pycache__/test_orders.cpython-312-pytest-9.0.1.pyc b/tests/__pycache__/test_orders.cpython-312-pytest-9.0.1.pyc
+new file mode 100644
+index 0000000..fc043f1
+Binary files /dev/null and b/tests/__pycache__/test_orders.cpython-312-pytest-9.0.1.pyc differ
+diff --git a/tests/__pycache__/test_reports.cpython-312-pytest-9.0.1.pyc b/tests/__pycache__/test_reports.cpython-312-pytest-9.0.1.pyc
+new file mode 100644
+index 0000000..a64da93
+Binary files /dev/null and b/tests/__pycache__/test_reports.cpython-312-pytest-9.0.1.pyc differ
+diff --git a/tests/__pycache__/test_reservations.cpython-312-pytest-9.0.1.pyc b/tests/__pycache__/test_reservations.cpython-312-pytest-9.0.1.pyc
+new file mode 100644
+index 0000000..09beb81
+Binary files /dev/null and b/tests/__pycache__/test_reservations.cpython-312-pytest-9.0.1.pyc differ
+diff --git a/tests/__pycache__/test_stock.cpython-312-pytest-9.0.1.pyc b/tests/__pycache__/test_stock.cpython-312-pytest-9.0.1.pyc
+new file mode 100644
+index 0000000..f302b75
+Binary files /dev/null and b/tests/__pycache__/test_stock.cpython-312-pytest-9.0.1.pyc differ
+diff --git a/tests/test_reports.py b/tests/test_reports.py
+index 4e5f0e6..cd3666f 100644
+--- a/tests/test_reports.py
++++ b/tests/test_reports.py
+@@ -9,3 +9,10 @@ def test_stock_report_lists_every_sku_sorted(service, repo):
+         StockRow("MUG", 0, 0, 0),
+         StockRow("TEE", 8, 3, 5),
+     ]
++
++
++def test_stock_report_available_accounts_for_holds(service, repo):
++    service.receive("MUG", "WH1", 8)
++    service.place_order("WH1", {"MUG": 3})
++    service.reserve("WH1", {"MUG": 2}, "cart-1")
++    assert stock_report(repo, service, "WH1")[1] == StockRow("MUG", 8, 3, 3)
+diff --git a/tests/test_reservations.py b/tests/test_reservations.py
+new file mode 100644
+index 0000000..7e3ac63
+--- /dev/null
++++ b/tests/test_reservations.py
+@@ -0,0 +1,252 @@
++from datetime import timedelta
++
++import pytest
++
++from inventory import InventoryService, OrderStatus, ReservationStatus
++from inventory.errors import (
++    IdempotencyConflict,
++    InsufficientStock,
++    InvalidOrder,
++    InvalidQuantity,
++    InvalidReservationState,
++    InventoryError,
++    ReservationExpired,
++    ReservationNotFound,
++    UnknownSku,
++    UnknownWarehouse,
++)
++
++TTL = timedelta(minutes=20)
++
++
++@pytest.fixture
++def stocked(service):
++    service.receive("MUG", "WH1", 10)
++    service.receive("TEE", "WH1", 5)
++    return service
++
++
++# -- reserve -------------------------------------------------------------
++def test_reserve_holds_stock_for_twenty_minutes(stocked, clock):
++    res = stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    assert (res.status, res.items, res.expires_at, res.order_id) == (
++        ReservationStatus.ACTIVE, {"MUG": 4}, clock.now() + TTL, None,
++    )
++
++
++def test_hold_reduces_available_but_not_on_hand_or_allocated(stocked):
++    stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    assert (
++        stocked.on_hand("MUG", "WH1"),
++        stocked.allocated("MUG", "WH1"),
++        stocked.held("MUG", "WH1"),
++        stocked.available("MUG", "WH1"),
++    ) == (10, 0, 4, 6)
++
++
++def test_holds_block_orders(stocked):
++    stocked.reserve("WH1", {"TEE": 5}, "cart-1")
++    with pytest.raises(InsufficientStock):
++        stocked.place_order("WH1", {"TEE": 1})
++
++
++def test_reserve_is_partial_per_line(stocked):
++    stocked.place_order("WH1", {"TEE": 3})
++    res = stocked.reserve("WH1", {"MUG": 4, "TEE": 5, "CAP": 2}, "cart-1")
++    assert res.items == {"MUG": 4, "TEE": 2}
++
++
++def test_reserve_raises_when_no_line_can_hold_anything(stocked, repo):
++    with pytest.raises(InsufficientStock):
++        stocked.reserve("WH1", {"CAP": 1}, "cart-1")
++    assert repo.reservations() == []
++
++
++def test_failed_reserve_leaves_no_trace(stocked):
++    with pytest.raises(InsufficientStock):
++        stocked.reserve("WH1", {"CAP": 1}, "cart-1")
++    stocked.receive("CAP", "WH1", 3)
++    res = stocked.reserve("WH1", {"CAP": 1}, "cart-1")
++    assert (res.reservation_id, res.items) == ("RES-0001", {"CAP": 1})
++
++
++@pytest.mark.parametrize(
++    ("warehouse", "items", "error"),
++    [
++        ("NOPE", {"MUG": 1}, UnknownWarehouse),
++        ("WH1", {"NOPE": 1}, UnknownSku),
++        ("WH1", {"MUG": 0}, InvalidQuantity),
++        ("WH1", {}, InvalidOrder),
++    ],
++)
++def test_reserve_validates_input(stocked, warehouse, items, error):
++    with pytest.raises(error):
++        stocked.reserve(warehouse, items, "cart-1")
++
++
++def test_ttl_is_configurable(repo, ledger, clock):
++    service = InventoryService(repo, ledger, clock, reservation_ttl=timedelta(minutes=5))
++    service.receive("MUG", "WH1", 1)
++    assert service.reserve("WH1", {"MUG": 1}, "k").expires_at == clock.now() + timedelta(minutes=5)
++
++
++@pytest.mark.parametrize("ttl", [timedelta(0), timedelta(minutes=-1)])
++def test_ttl_must_be_positive(repo, ledger, clock, ttl):
++    with pytest.raises(ValueError):
++        InventoryService(repo, ledger, clock, reservation_ttl=ttl)
++
++
++def test_new_errors_are_inventory_errors():
++    for error in (ReservationNotFound, ReservationExpired, InvalidReservationState,
++                  IdempotencyConflict):
++        assert issubclass(error, InventoryError)
++
++
++# -- idempotency ---------------------------------------------------------
++def test_retry_returns_original_without_holding_again(stocked, clock):
++    first = stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    clock.advance(minutes=5)
++    again = stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    assert again.reservation_id == first.reservation_id
++    assert again.expires_at == first.expires_at
++    assert stocked.held("MUG", "WH1") == 4
++
++
++def test_retry_compares_requested_not_held_items(stocked):
++    first = stocked.reserve("WH1", {"TEE": 8}, "cart-1")
++    assert first.items == {"TEE": 5}
++    assert stocked.reserve("WH1", {"TEE": 8}, "cart-1").reservation_id == first.reservation_id
++
++
++def test_retry_returns_current_state_even_after_hold_ended(stocked, clock):
++    res = stocked.reserve("WH1", {"MUG": 1}, "cart-1")
++    clock.advance(TTL)
++    again = stocked.reserve("WH1", {"MUG": 1}, "cart-1")
++    assert (again.reservation_id, again.status) == (res.reservation_id, ReservationStatus.EXPIRED)
++    assert stocked.held("MUG", "WH1") == 0
++
++
++@pytest.mark.parametrize(
++    ("warehouse", "items"),
++    [("WH1", {"MUG": 5}), ("WH1", {"MUG": 4, "TEE": 1}), ("WH2", {"MUG": 4})],
++)
++def test_same_key_different_request_conflicts(stocked, warehouse, items):
++    stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    with pytest.raises(IdempotencyConflict):
++        stocked.reserve(warehouse, items, "cart-1")
++
++
++def test_different_keys_make_separate_holds(stocked):
++    a = stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    b = stocked.reserve("WH1", {"MUG": 4}, "cart-2")
++    assert a.reservation_id != b.reservation_id
++    assert stocked.held("MUG", "WH1") == 8
++
++
++# -- expiry --------------------------------------------------------------
++def test_hold_is_active_just_before_expiry(stocked, clock):
++    res = stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    clock.advance(TTL - timedelta(microseconds=1))
++    assert stocked.get_reservation(res.reservation_id).status is ReservationStatus.ACTIVE
++    assert stocked.available("MUG", "WH1") == 6
++
++
++def test_hold_expires_at_expires_at_without_a_sweep(stocked, clock):
++    res = stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    clock.advance(TTL)
++    assert stocked.available("MUG", "WH1") == 10
++    assert stocked.get_reservation(res.reservation_id).status is ReservationStatus.EXPIRED
++
++
++def test_expired_stock_can_be_held_again(stocked, clock):
++    stocked.reserve("WH1", {"TEE": 5}, "cart-1")
++    clock.advance(TTL)
++    assert stocked.reserve("WH1", {"TEE": 5}, "cart-2").items == {"TEE": 5}
++
++
++def test_released_hold_does_not_become_expired(stocked, clock):
++    res = stocked.reserve("WH1", {"MUG": 1}, "cart-1")
++    stocked.release_reservation(res.reservation_id)
++    clock.advance(TTL * 2)
++    assert stocked.get_reservation(res.reservation_id).status is ReservationStatus.RELEASED
++
++
++# -- confirm -------------------------------------------------------------
++def test_confirm_turns_hold_into_order_for_held_units(stocked, clock):
++    res = stocked.reserve("WH1", {"MUG": 4, "TEE": 9}, "cart-1")
++    clock.advance(minutes=3)
++    order = stocked.confirm_reservation(res.reservation_id)
++    assert (order.status, order.warehouse, order.placed_at) == (
++        OrderStatus.PLACED, "WH1", clock.now(),
++    )
++    assert (order.quantity_of("MUG"), order.quantity_of("TEE")) == (4, 5)
++    confirmed = stocked.get_reservation(res.reservation_id)
++    assert (confirmed.status, confirmed.order_id) == (ReservationStatus.CONFIRMED, order.order_id)
++    assert (stocked.held("MUG", "WH1"), stocked.allocated("MUG", "WH1")) == (0, 4)
++    assert stocked.available("MUG", "WH1") == 6
++
++
++def test_confirm_twice_returns_same_order_even_after_expiry(stocked, clock, repo):
++    res = stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    order = stocked.confirm_reservation(res.reservation_id)
++    clock.advance(TTL * 2)
++    again = stocked.confirm_reservation(res.reservation_id)
++    assert again.order_id == order.order_id
++    assert len(repo.orders()) == 1
++    assert stocked.get_reservation(res.reservation_id).status is ReservationStatus.CONFIRMED
++
++
++def test_confirm_does_not_recheck_stock(stocked):
++    res = stocked.reserve("WH1", {"MUG": 10}, "cart-1")
++    stocked.adjust("MUG", "WH1", -3, note="broken")
++    assert stocked.confirm_reservation(res.reservation_id).quantity_of("MUG") == 10
++
++
++def test_confirm_expired_hold_is_rejected(stocked, clock, repo):
++    res = stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    clock.advance(TTL)
++    with pytest.raises(ReservationExpired):
++        stocked.confirm_reservation(res.reservation_id)
++    assert repo.orders() == []
++
++
++def test_confirm_released_hold_is_rejected(stocked):
++    res = stocked.reserve("WH1", {"MUG": 4}, "cart-1")
++    stocked.release_reservation(res.reservation_id)
++    with pytest.raises(InvalidReservationState):
++        stocked.confirm_reservation(res.reservation_id)
++
++
++# -- release -------------------------------------------------------------
++def test_release_frees_held_units(stocked):
++    res = stocked.reserve("WH1", {"TEE": 5}, "cart-1")
++    released = stocked.release_reservation(res.reservation_id)
++    assert released.status is ReservationStatus.RELEASED
++    assert stocked.available("TEE", "WH1") == 5
++
++
++def test_release_twice_is_a_no_op(stocked):
++    res = stocked.reserve("WH1", {"TEE": 5}, "cart-1")
++    stocked.release_reservation(res.reservation_id)
++    assert stocked.release_reservation(res.reservation_id).status is ReservationStatus.RELEASED
++
++
++def test_release_expired_hold_is_a_no_op(stocked, clock):
++    res = stocked.reserve("WH1", {"TEE": 5}, "cart-1")
++    clock.advance(TTL)
++    assert stocked.release_reservation(res.reservation_id).status is ReservationStatus.EXPIRED
++
++
++def test_release_confirmed_hold_is_rejected(stocked):
++    res = stocked.reserve("WH1", {"TEE": 5}, "cart-1")
++    stocked.confirm_reservation(res.reservation_id)
++    with pytest.raises(InvalidReservationState):
++        stocked.release_reservation(res.reservation_id)
++    assert stocked.allocated("TEE", "WH1") == 5
++
++
++# -- lookup --------------------------------------------------------------
++@pytest.mark.parametrize("action", ["get_reservation", "confirm_reservation", "release_reservation"])
++def test_unknown_reservation_is_reported(stocked, action):
++    with pytest.raises(ReservationNotFound):
++        getattr(stocked, action)("RES-9999")

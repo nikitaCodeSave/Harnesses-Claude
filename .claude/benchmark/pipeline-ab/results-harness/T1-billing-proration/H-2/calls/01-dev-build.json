@@ -1,0 +1,84 @@
+{
+ "n": 1,
+ "label": "build",
+ "role": "dev",
+ "session": "e85b16fe-ff09-47a8-b947-85f52344a0b2",
+ "resume": false,
+ "prompt": "Customers can't change plan right now: support has to cancel and resubscribe them by hand.\nAdd mid-cycle plan changes to the billing package: upgrades and downgrades, optionally\nswitching between monthly and annual billing, prorated so nobody pays twice for the same days.\n\nInterface (other code will call exactly this):\n- `BillingService.change_plan(subscription_id: str, new_plan_code: str, new_interval: Interval | None = None) -> Invoice | None`\n  in `src/billing/service.py`. `new_interval=None` keeps the subscription's current interval.\n- Return the invoice issued for the change (recorded in the store like every other invoice),\n  or `None` when nothing is billed at the moment of the request.\n- Add `InvalidPlanChange(BillingError)` to `src/billing/errors.py` for change requests that\n  can't be honoured; keep using the existing error classes where they already fit.",
+ "exit": 0,
+ "stderr_tail": "2026/11/30 00:58:25 socat[2932168] W exiting on signal 15\n",
+ "wall_s": 32.7,
+ "result": "Before I write code, I need some billing decisions from you. Once a customer has been invoiced under a policy, changing it is hard, and the code doesn't settle these. I've given my recommendation for each, so you can just reply \"go with the recommendations\" or override individual points.\n\n**What I found:** there's no git remote and no issue tracker set up, so I couldn't search for related issues. `LineItem` already accepts negative amounts, so credit lines work without changing the model.\n\n### 1. Downgrades (the most important choice)\nA downgrade means the unused days on the old plan are worth more than the remaining days on the new one.\n- **A. Credit on the invoice now.** Issue an invoice for the change with a credit line for the unused old plan and a charge line for the new plan. The total can be negative, and that invoice counts as the credit note. It's simple and symmetric with upgrades.\n- **B. Downgrade takes effect at renewal.** Change nothing now and return `None`; the next renewal bills the new plan. There's no credit to handle, but it needs a \"pending plan\" field on `Subscription` and changes to the renewal logic.\n- **C. Prorate now, carry the credit forward.** Never issue a negative invoice; keep a credit balance and apply it to the next invoice. This needs a balance concept that doesn't exist yet.\n\n**Recommendation: A.** It's the smallest change and keeps each invoice self-explanatory. The catch is that whatever consumes invoices has to cope with a negative total.\n\n### 2. Proration rule\n- Prorate by **days**: credit = old price × (unused days / days in the current period), charge = new price × the days covered / days in the new period. Round each line to the cent, half up.\n- The change takes effect **today**, so today counts as unused on the old plan.\n\n### 3. Period boundaries\n- **Same interval** (e.g. basic monthly → pro monthly): keep the current `period_end` and prorate the new plan over the remaining days.\n- **Interval switch** (monthly ↔ annual): start a new full period of the new interval today. The invoice credits the unused part of the old period and charges a full new period. Annual → monthly will usually come out as a net credit, which is handled by your answer to question 1.\n\n### 4. Edge cases\n| Case | Recommendation |\n|---|---|\n| Same plan and same interval | raise `InvalidPlanChange` |\n| Same plan, different interval | allowed (it's an interval switch) |\n| Unknown or retired target plan | `PlanNotFound` / `PlanNotAvailable` (the errors that already exist) |\n| Canceled subscription | `SubscriptionNotActive` |\n| Subscription in a trial | swap the plan and interval, keep the trial end date, return `None` |\n| Renewal overdue (`period_end <= today`, `renew_due` not run yet) | raise `InvalidPlanChange` rather than silently billing missed periods |\n| Change nets to exactly $0.00 | still issue the invoice (credit and charge lines that sum to zero) as an audit trail |\n\n### 5. Process\nYour project rules ask me to write a spec before building, in the tracker your config names, but none is configured. Should I put it in `docs/specs/plan-changes.md` and deliver the work as a branch, or just commit to `main`? Also, should I record the downgrade policy (question 1) as an ADR in `docs/adr/`? It fits the criteria: hard to reverse, and the result of a real trade-off.",
+ "is_error": false,
+ "num_turns": 4,
+ "total_cost_usd": 0.2457786,
+ "usage": {
+  "input_tokens": 8,
+  "cache_creation_input_tokens": 22606,
+  "cache_read_input_tokens": 96593,
+  "output_tokens": 2279,
+  "output_tokens_details": {
+   "thinking_tokens": 750
+  },
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 0
+  },
+  "service_tier": "standard",
+  "cache_creation": {
+   "ephemeral_1h_input_tokens": 22606,
+   "ephemeral_5m_input_tokens": 0
+  },
+  "inference_geo": "global",
+  "iterations": [],
+  "speed": "standard",
+  "fallback_credit": null
+ },
+ "modelUsage": {
+  "claude-opus-5-5": {
+   "inputTokens": 8,
+   "outputTokens": 2279,
+   "cacheReadInputTokens": 96593,
+   "cacheCreationInputTokens": 22606,
+   "webSearchRequests": 0,
+   "costUSD": 0.2457786,
+   "contextWindow": 1000000,
+   "maxOutputTokens": 128000,
+   "thinkingTokens": 750,
+   "cacheCreationEphemeral5mInputTokens": 0,
+   "cacheCreationEphemeral1hInputTokens": 22606,
+   "canonicalModel": "claude-opus-5-5",
+   "provider": "firstParty",
+   "costBasis": "list"
+  }
+ },
+ "duration_ms": 32081,
+ "permission_denials": [],
+ "subagent_stats": {
+  "spawned": 0,
+  "requested": {
+   "background": 0,
+   "foreground": 0,
+   "unset": 0
+  },
+  "started_in_background": 0,
+  "max_depth": 0,
+  "spawned_by_subagents": 0,
+  "completed": 0,
+  "failed": 0,
+  "killed": {
+   "parent": 0,
+   "user": 0,
+   "system": 0
+  },
+  "refused": {
+   "depth_limit": 0,
+   "concurrency_limit": 0,
+   "budget": 0
+  },
+  "by_type": {}
+ },
+ "stop_reason": "end_turn",
+ "terminal_reason": "completed",
+ "session_id": "e85b16fe-ff09-47a8-b947-85f52344a0b2"
+}

@@ -1,0 +1,828 @@
+diff --git a/README.md b/README.md
+index 8ad6142..49c3187 100644
+--- a/README.md
++++ b/README.md
+@@ -12,10 +12,13 @@ src/billing/
+   clock.py          Clock protocol + FixedClock
+   plans.py          Plan, Interval
+   periods.py        month arithmetic, period_end()
+-  subscriptions.py  Subscription, SubscriptionStatus
++  subscriptions.py  Subscription, SubscriptionStatus, ScheduledChange
+   invoices.py       Invoice, LineItem
+   store.py          InMemoryStore (plans, subscriptions, invoices)
+-  service.py        BillingService: subscribe / renew_due / cancel
++  service.py        BillingService: subscribe / change_plan / renew_due / cancel
++docs/
++  adr/              decisions that are hard to reverse
++  specs/            specs of work in progress
+ ```
+ 
+ ## Conventions
+@@ -27,6 +30,9 @@ src/billing/
+ - Billing periods are half-open `[period_start, period_end)`; the renewal is billed on
+   `period_end`. Month arithmetic clamps to the end of shorter months.
+ - Retired plans (`active=False`) cannot be sold; existing customers keep renewing on them.
++- Plan changes: only upgrades (higher monthly list price) are billed at once, prorated by
++  day. Downgrades, equal-price swaps and interval switches wait for `period_end`. Nothing is refunded or
++  credited (ADR 0001).
+ - Domain failures raise subclasses of `billing.errors.BillingError`.
+ 
+ ## Tests
+diff --git a/docs/adr/0001-plan-changes-defer-everything-but-upgrades.md b/docs/adr/0001-plan-changes-defer-everything-but-upgrades.md
+new file mode 100644
+index 0000000..efe8a2a
+--- /dev/null
++++ b/docs/adr/0001-plan-changes-defer-everything-but-upgrades.md
+@@ -0,0 +1,46 @@
++# 0001. Plan changes: only upgrades are prorated; everything else waits for the period end
++
++Status: accepted (2026-11-30)
++
++## Context
++
++Customers can now change plan mid-cycle (`BillingService.change_plan`). A change can move
++to a cheaper plan, or from annual to monthly billing, and in both cases the customer has
++already paid for time they would not use. The package has no notion of a refund or a
++credit balance, and `LineItem` does accept negative amounts, so a negative-total invoice
++was possible.
++
++## Decision
++
++- **Upgrades** (new plan's *monthly* list price strictly higher than the current plan's,
++  whatever the interval) apply immediately. They keep the current period dates and bill
++  the remaining days of the new plan minus the remaining days of the old plan, both at
++  the current interval's prices. Each line is rounded half-up on its own.
++- **Everything else, meaning downgrades, equal-price plan swaps and every interval
++  switch,** is stored on the subscription as a single `ScheduledChange` and applied by
++  the renewal at `period_end`, at the new plan and interval's full list price. Nothing is
++  billed, refunded or credited at the request.
++- An upgrade combined with an interval switch is split: the upgrade now, the interval at
++  the period end.
++
++## Options rejected
++
++- **Credit-note invoice now** (negative line for unused time, total can go below zero).
++  It needs no new state, but it effectively refunds money and pushes negative totals onto
++  payment collection.
++- **Credit balance on the subscription**, drawn down by later renewals. It needs new
++  money-carrying state and more complicated renewals, and it still refunds unused time
++  in effect.
++- **Re-anchoring the period on an interval switch** with a credit for unused time. It
++  would refund unused annual time, which is never done.
++
++## Consequences
++
++- `Subscription` carries `scheduled_change: ScheduledChange | None`. Production stores
++  must persist it.
++- A customer who downgrades keeps the higher plan until the period end, which is what
++  they paid for.
++- If two plans' monthly and annual prices are ordered differently (cheaper monthly but
++  dearer annual), an upgrade on an annual subscription can produce a zero or negative
++  prorated invoice, because the classification looks only at monthly prices. Plan
++  catalogues should keep the two prices in the same order.
+diff --git a/docs/specs/plan-change.md b/docs/specs/plan-change.md
+new file mode 100644
+index 0000000..7e7a9e8
+--- /dev/null
++++ b/docs/specs/plan-change.md
+@@ -0,0 +1,127 @@
++# Spec: mid-cycle plan changes
++
++## What and why
++
++Customers cannot change plan today. Support cancels them and resubscribes them by hand.
++This spec adds self-serve plan changes: upgrades, downgrades and switches between monthly
++and annual billing. Customers are prorated so nobody pays twice for the same days, and
++nobody is ever refunded or credited.
++
++## Interface (fixed by the owner, verbatim)
++
++- `BillingService.change_plan(subscription_id: str, new_plan_code: str, new_interval: Interval | None = None) -> Invoice | None`
++  in `src/billing/service.py`. `new_interval=None` keeps the subscription's current interval.
++- Return the invoice issued for the change (recorded in the store like every other invoice),
++  or `None` when nothing is billed at the moment of the request.
++- Add `InvalidPlanChange(BillingError)` to `src/billing/errors.py` for change requests that
++  can't be honoured; keep using the existing error classes where they already fit.
++
++## Behaviour
++
++The request asks for the subscription to end up on `(new_plan, new_interval)`. Call the
++subscription's current plan and interval `(plan, interval)`.
++
++- **Upgrade vs downgrade** depends only on the plans' **monthly** list prices, whatever
++  interval the customer is on or moving to. If the new plan's monthly price is strictly
++  higher, it is an upgrade. Otherwise (lower, or equal on a different plan) the change is
++  not an upgrade.
++- **Upgrade:** the plan switches now and the current period keeps its dates. One invoice
++  is issued today with two lines, both at the *current* interval's prices:
++  - a charge for the new plan: `new_price × remaining / period_days`
++  - a negative line for the unused part of the old plan: `−old_price × remaining / period_days`
++
++  `remaining` counts from today inclusive to `period_end` exclusive. `period_days` is the
++  real number of calendar days in the current period. Each line is computed exactly and
++  rounded half-up to cents on its own. The total is the sum of the two rounded lines.
++- **Upgrade plus interval switch:** the change is split. The upgrade is billed now as
++  above, at the current interval's prices. The interval switch is scheduled for the
++  period end.
++- **Not an upgrade, and any interval switch:** scheduled for the period end. Nothing is
++  billed, refunded or credited now, `change_plan` returns `None` and no invoice is
++  recorded. The customer stays on the current plan and interval until `period_end`. The
++  renewal then starts a period of the scheduled plan and interval at that interval's full
++  list price.
++- **Latest request wins:** a subscription has at most one scheduled change. A new request
++  replaces it. An upgrade that keeps the interval clears it.
++- **Same plan and same interval:** if a change is scheduled, the request cancels it,
++  returns `None` and bills nothing. If nothing is scheduled, it raises `InvalidPlanChange`.
++- **During a free trial:** any change (plan and/or interval) applies at once. The trial
++  end date stays the same, nothing is billed and the call returns `None`. At trial end the
++  customer is billed the full price of the plan and interval they are on by then.
++- **Retired plans:** customers on a retired plan can move off it like anyone else.
++
++## Rejections (a rejected request changes nothing)
++
++| Situation | Error |
++|---|---|
++| unknown subscription | `SubscriptionNotFound` |
++| canceled subscription | `SubscriptionNotActive` |
++| unknown target plan | `PlanNotFound` |
++| target plan retired (including an interval-only switch on a retired plan) | `PlanNotAvailable` |
++| renewal already due (`period_end <= today`, `renew_due` not yet run) | `InvalidPlanChange` |
++| same plan and interval, nothing scheduled | `InvalidPlanChange` |
++| `new_interval` neither `None` nor an `Interval` (a programming error, like a float price) | `TypeError` |
++
++## Acceptance criteria (each is a test in `tests/test_plan_change.py`)
++
++- [ ] An upgrade mid-period issues a prorated invoice today, and each line is rounded on
++      its own.
++- [ ] Proration uses the real number of calendar days in the period (28-day February,
++      365-day year).
++- [ ] An upgrade on the first day of the period credits the old plan in full.
++- [ ] After an upgrade the period dates are unchanged, and the next renewal bills the new
++      plan at its full price.
++- [ ] Upgrade vs downgrade is decided by the monthly price, even on an annual subscription.
++- [ ] A downgrade returns `None`, records no invoice, keeps the current plan, and the
++      renewal bills the new plan at its full price.
++- [ ] A change to a different plan with the same monthly price waits for the period end.
++- [ ] An interval switch, in either direction, waits for the period end. The renewal
++      starts a period of the new interval at its full price.
++- [ ] An upgrade plus interval switch bills the upgrade now at the current interval's
++      prices and switches the interval at the period end.
++- [ ] A new request replaces the scheduled change. An upgrade that keeps the interval
++      clears it.
++- [ ] Same plan and interval cancels a scheduled change, or raises `InvalidPlanChange`
++      when nothing is scheduled.
++- [ ] During a trial a change applies at once and bills nothing. Trial end bills the new
++      plan and interval.
++- [ ] Every rejection in the table raises its error and leaves the subscription and the
++      invoices unchanged.
++- [ ] A customer on a retired plan can change to an active plan.
++- [ ] A scheduled change still applies at renewal if its plan was retired in the meantime.
++
++## Decisions settled in the interview
++
++- **Downgrades wait for the period end** rather than issuing a negative credit-note
++  invoice now (option A) or keeping a credit balance on the subscription (option B).
++  Nothing is ever refunded or credited. Recorded in ADR 0001.
++- **Interval switches wait for the period end** rather than starting a new period today
++  with a credit for unused time. Unused annual time is never refunded. ADR 0001.
++- **Upgrade plus interval switch is split**: prorated upgrade now, interval at period end.
++- **Classification by monthly list price**, whatever interval the customer is on.
++- **Per-line rounding** (half-up), rather than rounding the net difference once.
++- **Changes during a trial apply at once**, because there is no paid time to prorate.
++- **A renewal that is already due is rejected** rather than caught up inside
++  `change_plan`. Catching up would issue renewal invoices the caller never asked for,
++  and `change_plan` returns at most one invoice. (Implementer's choice; the owner had no
++  preference.)
++- **An interval-only switch on a retired plan is rejected** with `PlanNotAvailable`,
++  because it sells the retired plan in a configuration the customer does not have.
++  (Implementer's choice; the owner had no preference.)
++- **A scheduled change to a plan retired later still applies**: it was sold when the
++  plan was active. That matches "existing customers keep being billed on retired plans".
++- **An upgrade whose rounded lines net to zero still issues its invoice**, because the
++  plan does change at that moment.
++
++## Non-goals
++
++- Refunds, credits, credit balances, negative-total invoices from downgrades.
++- Plan changes on a date other than today.
++- Changing a canceled subscription, or un-canceling one.
++- Payment collection.
++
++## Scope limits
++
++Touches `service.py`, `subscriptions.py`, `errors.py`, `__init__.py`, the README and the
++tests. Adding a field to `Subscription` means the production database store needs to
++persist it as well.
+diff --git a/src/billing/__init__.py b/src/billing/__init__.py
+index cfe5c0f..ce2167d 100644
+--- a/src/billing/__init__.py
++++ b/src/billing/__init__.py
+@@ -4,6 +4,7 @@ from billing.clock import Clock, FixedClock
+ from billing.errors import (
+     BillingError,
+     InvalidPlan,
++    InvalidPlanChange,
+     InvoiceError,
+     PlanNotAvailable,
+     PlanNotFound,
+@@ -15,7 +16,7 @@ from billing.money import to_money
+ from billing.plans import Interval, Plan
+ from billing.service import BillingService
+ from billing.store import InMemoryStore
+-from billing.subscriptions import Subscription, SubscriptionStatus
++from billing.subscriptions import ScheduledChange, Subscription, SubscriptionStatus
+ 
+ __all__ = [
+     "BillingError",
+@@ -25,12 +26,14 @@ __all__ = [
+     "InMemoryStore",
+     "Interval",
+     "InvalidPlan",
++    "InvalidPlanChange",
+     "Invoice",
+     "InvoiceError",
+     "LineItem",
+     "Plan",
+     "PlanNotAvailable",
+     "PlanNotFound",
++    "ScheduledChange",
+     "Subscription",
+     "SubscriptionNotActive",
+     "SubscriptionNotFound",
+diff --git a/src/billing/errors.py b/src/billing/errors.py
+index ef85b3e..4b59d31 100644
+--- a/src/billing/errors.py
++++ b/src/billing/errors.py
+@@ -27,3 +27,7 @@ class SubscriptionNotActive(BillingError):
+ 
+ class InvoiceError(BillingError):
+     """An invoice or line item is malformed."""
++
++
++class InvalidPlanChange(BillingError):
++    """A plan change request cannot be honoured (nothing to change, renewal overdue)."""
+diff --git a/src/billing/service.py b/src/billing/service.py
+index aa6734c..3ea0be7 100644
+--- a/src/billing/service.py
++++ b/src/billing/service.py
+@@ -1,17 +1,19 @@
+-"""Billing operations: subscribe, renew, cancel."""
++"""Billing operations: subscribe, change plan, renew, cancel."""
+ 
+ from __future__ import annotations
+ 
+ from dataclasses import replace
+ from datetime import date, timedelta
++from decimal import Decimal
+ 
+ from billing.clock import Clock
+-from billing.errors import PlanNotAvailable, SubscriptionNotActive
++from billing.errors import InvalidPlanChange, PlanNotAvailable, SubscriptionNotActive
+ from billing.invoices import Invoice, LineItem
++from billing.money import to_money
+ from billing.periods import period_end
+ from billing.plans import Interval, Plan
+ from billing.store import InMemoryStore
+-from billing.subscriptions import Subscription, SubscriptionStatus
++from billing.subscriptions import ScheduledChange, Subscription, SubscriptionStatus
+ 
+ 
+ class BillingService:
+@@ -65,6 +67,77 @@ class BillingService:
+         self._issue_invoice(subscription, [self._period_line(plan, subscription)], today)
+         return subscription
+ 
++    def change_plan(
++        self,
++        subscription_id: str,
++        new_plan_code: str,
++        new_interval: Interval | None = None,
++    ) -> Invoice | None:
++        """Move a subscription to another plan and/or interval (ADR 0001).
++
++        An upgrade (a higher *monthly* list price, whatever the interval) applies
++        now. The period keeps its dates and the remaining days are billed today
++        at the current interval's prices: the new plan minus the unused part of
++        the old one. Everything else, meaning downgrades, equal-price swaps and
++        any interval switch (including the one in an upgrade that also switches
++        interval), is scheduled for ``period_end``, when the renewal bills it at
++        full price. Nothing is ever refunded or credited. During a trial every
++        change applies at once and nothing is billed.
++
++        Returns the invoice issued for the change, or ``None`` when nothing is
++        billed now. Asking for the current plan and interval cancels a scheduled
++        change. A rejected request changes nothing.
++        """
++        if new_interval is not None and not isinstance(new_interval, Interval):
++            # Stored and only used at renewal: fail now, not inside renew_due.
++            raise TypeError(f"new_interval must be an Interval or None, got {type(new_interval).__name__}")
++        subscription = self._store.get_subscription(subscription_id)
++        if subscription.is_canceled:
++            raise SubscriptionNotActive(subscription_id)
++        new_plan = self._store.get_plan(new_plan_code)
++        interval = subscription.interval if new_interval is None else new_interval
++        today = self._clock.today()
++        if subscription.period_end <= today:
++            raise InvalidPlanChange(
++                f"{subscription_id}: the renewal due on {subscription.period_end.isoformat()} "
++                "has not been billed yet"
++            )
++
++        if (new_plan.code, interval) == (subscription.plan_code, subscription.interval):
++            if subscription.scheduled_change is None:
++                raise InvalidPlanChange(
++                    f"{subscription_id} is already on {new_plan.code} ({interval.value})"
++                )
++            self._store.save_subscription(replace(subscription, scheduled_change=None))
++            return None
++
++        if not new_plan.active:
++            raise PlanNotAvailable(new_plan.code)
++
++        if subscription.status is SubscriptionStatus.TRIALING:
++            self._store.save_subscription(
++                replace(subscription, plan_code=new_plan.code, interval=interval, scheduled_change=None)
++            )
++            return None
++
++        current_plan = self._store.get_plan(subscription.plan_code)
++        if new_plan.monthly_price <= current_plan.monthly_price:
++            self._store.save_subscription(
++                replace(subscription, scheduled_change=ScheduledChange(new_plan.code, interval))
++            )
++            return None
++
++        lines = self._upgrade_lines(current_plan, new_plan, subscription, today)
++        upgraded = replace(
++            subscription,
++            plan_code=new_plan.code,
++            scheduled_change=(
++                None if interval is subscription.interval else ScheduledChange(new_plan.code, interval)
++            ),
++        )
++        self._store.save_subscription(upgraded)
++        return self._issue_invoice(upgraded, lines, today)
++
+     def renew_due(self) -> list[Invoice]:
+         """Bill every subscription whose current period has ended.
+ 
+@@ -95,6 +168,12 @@ class BillingService:
+     # internals
+ 
+     def _renew(self, subscription: Subscription) -> tuple[Subscription, Invoice]:
++        change = subscription.scheduled_change
++        if change is not None:
++            # Applied even if the plan was retired since: it was sold while active.
++            subscription = replace(
++                subscription, plan_code=change.plan_code, interval=change.interval, scheduled_change=None
++            )
+         plan = self._store.get_plan(subscription.plan_code)
+         start = subscription.period_end
+         renewed = replace(
+@@ -118,6 +197,28 @@ class BillingService:
+             amount=plan.price_for(interval),
+         )
+ 
++    @staticmethod
++    def _upgrade_lines(old: Plan, new: Plan, subscription: Subscription, today: date) -> list[LineItem]:
++        """New plan for the rest of the period, minus the old plan for the same days.
++
++        Both lines use the current interval's prices. ``today`` counts as a
++        remaining day.
++        """
++        interval = subscription.interval
++        remaining = (subscription.period_end - today).days
++        period_days = (subscription.period_end - subscription.period_start).days
++        span = f"{today.isoformat()} to {subscription.period_end.isoformat()} ({remaining}/{period_days} days)"
++        return [
++            LineItem(
++                f"{new.name} ({interval.value}) {span}",
++                _prorate(new.price_for(interval), remaining, period_days),
++            ),
++            LineItem(
++                f"Unused {old.name} ({interval.value}) {span}",
++                -_prorate(old.price_for(interval), remaining, period_days),
++            ),
++        ]
++
+     def _issue_invoice(self, subscription: Subscription, lines: list[LineItem], issued_on: date) -> Invoice:
+         invoice = Invoice(
+             id=self._store.next_id("inv"),
+@@ -128,3 +229,15 @@ class BillingService:
+         )
+         self._store.add_invoice(invoice)
+         return invoice
++
++
++def _prorate(price: Decimal, days: int, period_days: int) -> Decimal:
++    """``price * days / period_days``, rounded half-up to cents from the exact value.
++
++    Integer arithmetic on cents, so no intermediate rounding can tip a result
++    that sits near a half cent.
++    """
++    whole, rest = divmod(int(price * 100) * days, period_days)
++    if 2 * rest >= period_days:
++        whole += 1
++    return to_money(Decimal(whole).scaleb(-2))
+diff --git a/src/billing/subscriptions.py b/src/billing/subscriptions.py
+index 8135d10..470100f 100644
+--- a/src/billing/subscriptions.py
++++ b/src/billing/subscriptions.py
+@@ -9,6 +9,14 @@ from enum import Enum
+ from billing.plans import Interval
+ 
+ 
++@dataclass(frozen=True)
++class ScheduledChange:
++    """A plan and interval the subscription moves to at its next renewal."""
++
++    plan_code: str
++    interval: Interval
++
++
+ class SubscriptionStatus(Enum):
+     TRIALING = "trialing"
+     ACTIVE = "active"
+@@ -23,6 +31,9 @@ class Subscription:
+     While ``TRIALING`` the current period is the free trial; the first paid
+     period starts on ``period_end``.
+ 
++    ``scheduled_change`` is applied by the renewal at ``period_end``: the new
++    period uses its plan and interval at full list price.
++
+     Instances are immutable: build a changed copy with
+     ``dataclasses.replace`` and save it through the store.
+     """
+@@ -35,6 +46,7 @@ class Subscription:
+     period_start: date
+     period_end: date
+     canceled_on: date | None = None
++    scheduled_change: ScheduledChange | None = None
+ 
+     def __post_init__(self) -> None:
+         if self.period_end <= self.period_start:
+diff --git a/tests/__pycache__/test_plan_change.cpython-312-pytest-9.0.1.pyc b/tests/__pycache__/test_plan_change.cpython-312-pytest-9.0.1.pyc
+new file mode 100644
+index 0000000..eaf2402
+Binary files /dev/null and b/tests/__pycache__/test_plan_change.cpython-312-pytest-9.0.1.pyc differ
+diff --git a/tests/test_plan_change.py b/tests/test_plan_change.py
+new file mode 100644
+index 0000000..4d53f48
+--- /dev/null
++++ b/tests/test_plan_change.py
+@@ -0,0 +1,355 @@
++"""BillingService.change_plan — see docs/specs/plan-change.md and ADR 0001.
++
++Fixture plans: basic 10.00/month 100.00/year, pro 30.00/month 300.00/year.
++The clock starts on 2026-01-15.
++"""
++
++from datetime import date
++from decimal import Decimal
++
++import pytest
++
++from billing.errors import (
++    InvalidPlanChange,
++    PlanNotAvailable,
++    PlanNotFound,
++    SubscriptionNotActive,
++    SubscriptionNotFound,
++)
++from billing.plans import Interval, Plan
++from billing.subscriptions import ScheduledChange, SubscriptionStatus
++
++
++def amounts(invoice):
++    return [line.amount for line in invoice.lines]
++
++
++# upgrades: prorated now
++
++
++def test_upgrade_bills_remaining_days_today(service, store, clock):
++    sub = service.subscribe("cus_1", "basic")  # 2026-01-15 to 2026-02-15, 31 days
++    clock.move_to(date(2026, 1, 20))  # 26 days left
++
++    invoice = service.change_plan(sub.id, "pro")
++
++    assert invoice is not None
++    assert invoice.issued_on == date(2026, 1, 20)
++    assert amounts(invoice) == [Decimal("25.16"), Decimal("-8.39")]  # 30*26/31, 10*26/31
++    assert invoice.total == Decimal("16.77")
++    assert store.invoices_for(sub.id)[-1] == invoice
++
++
++def test_upgrade_rounds_each_line_on_its_own(service, clock):
++    sub = service.subscribe("cus_1", "basic")
++    clock.move_to(date(2026, 2, 12))  # 3 of 31 days left
++
++    invoice = service.change_plan(sub.id, "pro")
++
++    # 2.9032 -> 2.90 and 0.9677 -> 0.97; rounding the net 1.9355 would give 1.94
++    assert amounts(invoice) == [Decimal("2.90"), Decimal("-0.97")]
++    assert invoice.total == Decimal("1.93")
++
++
++def test_upgrade_uses_real_calendar_days_of_a_short_month(service, clock):
++    clock.move_to(date(2026, 2, 1))
++    sub = service.subscribe("cus_1", "basic")  # 2026-02-01 to 2026-03-01, 28 days
++    clock.move_to(date(2026, 2, 15))  # 14 days left: exactly half
++
++    invoice = service.change_plan(sub.id, "pro")
++
++    assert amounts(invoice) == [Decimal("15.00"), Decimal("-5.00")]
++
++
++def test_annual_upgrade_prorates_over_the_year_at_annual_prices(service, clock):
++    sub = service.subscribe("cus_1", "basic", Interval.ANNUAL)  # to 2027-01-15, 365 days
++    clock.move_to(date(2026, 7, 15))  # 184 days left
++
++    invoice = service.change_plan(sub.id, "pro")
++
++    assert amounts(invoice) == [Decimal("151.23"), Decimal("-50.41")]  # 300*184/365, 100*184/365
++
++
++def test_upgrade_on_first_day_credits_old_plan_in_full(service):
++    sub = service.subscribe("cus_1", "basic")
++
++    invoice = service.change_plan(sub.id, "pro")
++
++    assert amounts(invoice) == [Decimal("30.00"), Decimal("-10.00")]
++
++
++def test_upgrade_keeps_period_and_next_renewal_bills_new_plan(service, store, clock):
++    sub = service.subscribe("cus_1", "basic")
++    clock.move_to(date(2026, 1, 20))
++    service.change_plan(sub.id, "pro")
++
++    upgraded = store.get_subscription(sub.id)
++    assert (upgraded.plan_code, upgraded.interval) == ("pro", Interval.MONTHLY)
++    assert (upgraded.period_start, upgraded.period_end) == (date(2026, 1, 15), date(2026, 2, 15))
++    assert upgraded.scheduled_change is None
++
++    clock.move_to(date(2026, 2, 15))
++    [renewal] = service.renew_due()
++    assert renewal.total == Decimal("30.00")
++
++
++def test_upgrade_is_decided_by_monthly_price_even_on_annual(service, store, clock):
++    # promo is dearer per month than basic but costs the same per year
++    store.add_plan(Plan("promo", "Promo", Decimal("20.00"), Decimal("100.00")))
++    sub = service.subscribe("cus_1", "basic", Interval.ANNUAL)
++    clock.move_to(date(2026, 7, 15))
++
++    invoice = service.change_plan(sub.id, "promo")
++
++    assert invoice is not None  # applied now as an upgrade, not deferred
++    assert store.get_subscription(sub.id).plan_code == "promo"
++    assert invoice.total == Decimal("0.00")
++
++
++# downgrades and interval switches: at period end, nothing billed now
++
++
++def test_downgrade_waits_for_period_end(service, store, clock):
++    sub = service.subscribe("cus_1", "pro")
++    clock.move_to(date(2026, 1, 20))
++
++    assert service.change_plan(sub.id, "basic") is None
++
++    current = store.get_subscription(sub.id)
++    assert len(store.invoices_for(sub.id)) == 1  # only the original subscription invoice
++    assert current.plan_code == "pro"
++    assert current.scheduled_change == ScheduledChange("basic", Interval.MONTHLY)
++
++    clock.move_to(date(2026, 2, 15))
++    [renewal] = service.renew_due()
++    renewed = store.get_subscription(sub.id)
++    assert renewal.total == Decimal("10.00")
++    assert (renewed.plan_code, renewed.scheduled_change) == ("basic", None)
++
++
++def test_equal_monthly_price_change_waits_for_period_end(service, store):
++    store.add_plan(Plan("team", "Team", Decimal("30.00"), Decimal("250.00")))
++    sub = service.subscribe("cus_1", "pro")
++
++    assert service.change_plan(sub.id, "team") is None
++    assert store.get_subscription(sub.id).scheduled_change == ScheduledChange("team", Interval.MONTHLY)
++
++
++def test_monthly_to_annual_waits_for_period_end(service, store, clock):
++    sub = service.subscribe("cus_1", "basic")
++    clock.move_to(date(2026, 1, 20))
++
++    assert service.change_plan(sub.id, "basic", Interval.ANNUAL) is None
++    assert len(store.invoices_for(sub.id)) == 1
++    assert store.get_subscription(sub.id).interval is Interval.MONTHLY
++
++    clock.move_to(date(2026, 2, 15))
++    [renewal] = service.renew_due()
++    renewed = store.get_subscription(sub.id)
++    assert renewal.total == Decimal("100.00")
++    assert (renewed.interval, renewed.period_end) == (Interval.ANNUAL, date(2027, 2, 15))
++
++
++def test_annual_to_monthly_waits_for_period_end_without_refund(service, store, clock):
++    sub = service.subscribe("cus_1", "pro", Interval.ANNUAL)
++    clock.move_to(date(2026, 3, 1))
++
++    assert service.change_plan(sub.id, "pro", Interval.MONTHLY) is None
++    assert len(store.invoices_for(sub.id)) == 1
++
++    clock.move_to(date(2027, 1, 15))
++    [renewal] = service.renew_due()
++    renewed = store.get_subscription(sub.id)
++    assert renewal.total == Decimal("30.00")
++    assert (renewed.interval, renewed.period_end) == (Interval.MONTHLY, date(2027, 2, 15))
++
++
++def test_downgrade_with_interval_switch_waits_for_period_end(service, store, clock):
++    sub = service.subscribe("cus_1", "pro", Interval.ANNUAL)
++
++    assert service.change_plan(sub.id, "basic", Interval.MONTHLY) is None
++
++    clock.move_to(date(2027, 1, 15))
++    [renewal] = service.renew_due()
++    renewed = store.get_subscription(sub.id)
++    assert renewal.total == Decimal("10.00")
++    assert (renewed.plan_code, renewed.interval) == ("basic", Interval.MONTHLY)
++
++
++def test_upgrade_with_interval_switch_is_split(service, store, clock):
++    sub = service.subscribe("cus_1", "basic")
++    clock.move_to(date(2026, 1, 20))
++
++    invoice = service.change_plan(sub.id, "pro", Interval.ANNUAL)
++
++    # the upgrade now, at the current (monthly) prices
++    assert amounts(invoice) == [Decimal("25.16"), Decimal("-8.39")]
++    now = store.get_subscription(sub.id)
++    assert (now.plan_code, now.interval) == ("pro", Interval.MONTHLY)
++    assert now.scheduled_change == ScheduledChange("pro", Interval.ANNUAL)
++
++    # the interval at the period end
++    clock.move_to(date(2026, 2, 15))
++    [renewal] = service.renew_due()
++    renewed = store.get_subscription(sub.id)
++    assert renewal.total == Decimal("300.00")
++    assert (renewed.interval, renewed.period_end) == (Interval.ANNUAL, date(2027, 2, 15))
++
++
++# the scheduled change
++
++
++def test_new_request_replaces_scheduled_change(service, store):
++    sub = service.subscribe("cus_1", "pro")
++    service.change_plan(sub.id, "basic")
++
++    assert service.change_plan(sub.id, "pro", Interval.ANNUAL) is None
++    assert store.get_subscription(sub.id).scheduled_change == ScheduledChange("pro", Interval.ANNUAL)
++
++
++def test_upgrade_keeping_interval_clears_scheduled_change(service, store, clock):
++    sub = service.subscribe("cus_1", "basic")
++    service.change_plan(sub.id, "basic", Interval.ANNUAL)
++
++    service.change_plan(sub.id, "pro")
++
++    assert store.get_subscription(sub.id).scheduled_change is None
++    clock.move_to(date(2026, 2, 15))
++    [renewal] = service.renew_due()
++    assert (renewal.total, store.get_subscription(sub.id).interval) == (Decimal("30.00"), Interval.MONTHLY)
++
++
++def test_same_plan_and_interval_cancels_scheduled_change(service, store, clock):
++    sub = service.subscribe("cus_1", "pro")
++    service.change_plan(sub.id, "basic")
++
++    assert service.change_plan(sub.id, "pro") is None
++    assert store.get_subscription(sub.id).scheduled_change is None
++    assert len(store.invoices_for(sub.id)) == 1
++
++    clock.move_to(date(2026, 2, 15))
++    [renewal] = service.renew_due()
++    assert renewal.total == Decimal("30.00")
++
++
++def test_same_plan_and_interval_with_nothing_scheduled_is_rejected(service):
++    sub = service.subscribe("cus_1", "pro", Interval.ANNUAL)
++    with pytest.raises(InvalidPlanChange):
++        service.change_plan(sub.id, "pro")
++
++
++def test_scheduled_change_applies_even_if_its_plan_was_retired(service, store, clock):
++    sub = service.subscribe("cus_1", "pro")
++    service.change_plan(sub.id, "basic")
++    store.retire_plan("basic")
++
++    clock.move_to(date(2026, 2, 15))
++    [renewal] = service.renew_due()
++    assert (renewal.total, store.get_subscription(sub.id).plan_code) == (Decimal("10.00"), "basic")
++
++
++# trials
++
++
++def test_change_during_trial_applies_at_once_and_bills_nothing(service, store, clock):
++    sub = service.subscribe("cus_1", "basic", trial_days=14)  # trial ends 2026-01-29
++    clock.move_to(date(2026, 1, 20))
++
++    assert service.change_plan(sub.id, "pro", Interval.ANNUAL) is None
++
++    now = store.get_subscription(sub.id)
++    assert store.invoices_for(sub.id) == []
++    assert (now.status, now.plan_code, now.interval) == (SubscriptionStatus.TRIALING, "pro", Interval.ANNUAL)
++    assert (now.period_end, now.scheduled_change) == (date(2026, 1, 29), None)
++
++    clock.move_to(date(2026, 1, 29))
++    [first] = service.renew_due()
++    assert first.total == Decimal("300.00")
++    assert store.get_subscription(sub.id).period_end == date(2027, 1, 29)
++
++
++def test_downgrade_during_trial_applies_at_once(service, store, clock):
++    sub = service.subscribe("cus_1", "pro", trial_days=14)
++
++    assert service.change_plan(sub.id, "basic") is None
++    assert store.get_subscription(sub.id).plan_code == "basic"
++
++    clock.move_to(date(2026, 1, 29))
++    [first] = service.renew_due()
++    assert first.total == Decimal("10.00")
++
++
++# retired plans
++
++
++def test_customer_on_retired_plan_can_move_off_it(service, store):
++    sub = service.subscribe("cus_1", "basic")
++    store.retire_plan("basic")
++
++    invoice = service.change_plan(sub.id, "pro")
++
++    assert invoice is not None
++    assert store.get_subscription(sub.id).plan_code == "pro"
++
++
++# rejections change nothing
++
++
++def _assert_rejected(service, store, sub_id, error, plan_code, interval=None):
++    before_sub = store.get_subscription(sub_id)
++    before_invoices = store.invoices_for(sub_id)
++    with pytest.raises(error):
++        service.change_plan(sub_id, plan_code, interval)
++    assert store.get_subscription(sub_id) == before_sub
++    assert store.invoices_for(sub_id) == before_invoices
++
++
++def test_unknown_subscription_is_rejected(service):
++    with pytest.raises(SubscriptionNotFound):
++        service.change_plan("sub_9999", "pro")
++
++
++def test_canceled_subscription_is_rejected(service, store):
++    sub = service.subscribe("cus_1", "basic")
++    service.cancel(sub.id)
++    _assert_rejected(service, store, sub.id, SubscriptionNotActive, "pro")
++
++
++def test_unknown_plan_is_rejected(service, store):
++    sub = service.subscribe("cus_1", "basic")
++    _assert_rejected(service, store, sub.id, PlanNotFound, "gold")
++
++
++def test_retired_target_plan_is_rejected(service, store):
++    sub = service.subscribe("cus_1", "pro")
++    service.change_plan(sub.id, "pro", Interval.ANNUAL)  # something scheduled must survive
++    store.retire_plan("basic")
++    _assert_rejected(service, store, sub.id, PlanNotAvailable, "basic")
++
++
++def test_interval_switch_on_retired_plan_is_rejected(service, store):
++    sub = service.subscribe("cus_1", "basic")
++    store.retire_plan("basic")
++    _assert_rejected(service, store, sub.id, PlanNotAvailable, "basic", Interval.ANNUAL)
++
++
++def test_retired_target_plan_is_rejected_during_trial(service, store):
++    sub = service.subscribe("cus_1", "pro", trial_days=14)
++    store.retire_plan("basic")
++    _assert_rejected(service, store, sub.id, PlanNotAvailable, "basic")
++
++
++def test_change_while_renewal_is_due_is_rejected(service, store, clock):
++    sub = service.subscribe("cus_1", "basic")
++    clock.move_to(date(2026, 2, 15))
++    _assert_rejected(service, store, sub.id, InvalidPlanChange, "pro")
++
++
++def test_interval_that_is_not_an_interval_is_rejected(service, store):
++    sub = service.subscribe("cus_1", "pro")
++    _assert_rejected(service, store, sub.id, TypeError, "basic", "annual")
++
++
++def test_same_plan_rejection_changes_nothing(service, store):
++    sub = service.subscribe("cus_1", "basic")
++    _assert_rejected(service, store, sub.id, InvalidPlanChange, "basic", Interval.MONTHLY)
