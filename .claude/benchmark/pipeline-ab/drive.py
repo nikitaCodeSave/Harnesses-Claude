@@ -8,6 +8,8 @@ Arms (see README.md):
   P  Pocock         — /grill-with-docs -> /to-spec -> /to-tickets (one context) -> fresh /implement-spec
   N  kit CLAUDE.md  — the kit's root CLAUDE.md (How we work + Project knowledge) in the repo; the brief, nothing else
   C  kit commands   — the same CLAUDE.md plus the harness plugin; the brief typed as /harness:task <brief>
+  H  kit hook       — the 4.x kit's root CLAUDE.md (the marker, no flow block) plus the harness plugin, whose
+                      SessionStart hook supplies the flow; the brief, nothing else
 
 Every human turn is played by a user simulator that holds the task's private NOTES.md.
 Workspaces live outside the repo; only logs, the final patch and meta land in results/.
@@ -37,7 +39,10 @@ USER_EFFORT = os.environ.get("PAB_USER_EFFORT", "medium")
 POCOCK_REPO = pathlib.Path(os.environ.get("PAB_POCOCK_REPO", "~/.local/share/mattpocock-skills")).expanduser()
 POCOCK_COMMIT = os.environ.get("PAB_POCOCK_COMMIT", "59db609")
 KIT_REPO = pathlib.Path(os.environ.get("PAB_KIT_REPO", "~/PROJECTS/claude-code-harness")).expanduser()
-KIT_COMMIT = os.environ.get("PAB_KIT_COMMIT", "ff79e91")
+KIT_COMMIT = os.environ.get("PAB_KIT_COMMIT", "ff79e91")  # N, C: the kit with the flow block in CLAUDE.md
+KIT_HOOK_COMMIT = os.environ.get("PAB_KIT_HOOK_COMMIT", "117bce4")  # H: the kit whose hook supplies the flow
+KIT_MARKER = "<!-- harness -->"
+PROJECTS = pathlib.Path("~/.claude/projects").expanduser()
 CALL_TIMEOUT = int(os.environ.get("PAB_CALL_TIMEOUT", "5400"))
 MAX_USER_TURNS = int(os.environ.get("PAB_MAX_USER_TURNS", "20"))
 MAX_REVIEW_ROUNDS = 3
@@ -106,10 +111,13 @@ class Run:
         self.notes = (self.tdir / "NOTES.md").read_text().strip()
         self.calls = 0
         self.transcript = []
+        self.dev_sessions = []
+        self.kit_commit = KIT_HOOK_COMMIT if arm == "H" else KIT_COMMIT
+        version = subprocess.run(["claude", "--version"], capture_output=True, text=True, env=ENV).stdout.strip()
         self.meta = {"task": task, "arm": arm, "rep": rep, "model": MODEL, "effort": EFFORT, "user_mode": USER_MODE,
                      "user_model": USER_MODEL, "pocock_commit": POCOCK_COMMIT if arm == "P" else None,
-                     "kit_commit": KIT_COMMIT if arm in ("N", "C") else None,
-                     "stages": [], "errors": []}
+                     "kit_commit": self.kit_commit if arm in ("N", "C", "H") else None,
+                     "claude_version": version, "stages": [], "errors": []}
         self.user_session = None
 
     # ---------- setup ----------
@@ -133,12 +141,12 @@ class Run:
                 except OSError:
                     shutil.rmtree(tmp, ignore_errors=True)
             self.apply_pocock_setup()
-        if self.arm in ("N", "C"):
-            kit = WORK / f"harness-{KIT_COMMIT}"
+        if self.arm in ("N", "C", "H"):
+            kit = WORK / f"harness-{self.kit_commit}"
             if not kit.exists():
-                tmp = WORK / f"harness-{KIT_COMMIT}.tmp-{os.getpid()}"
+                tmp = WORK / f"harness-{self.kit_commit}.tmp-{os.getpid()}"
                 tmp.mkdir(parents=True)
-                tar = subprocess.run(["git", "-C", str(KIT_REPO), "archive", KIT_COMMIT, "plugins/harness"],
+                tar = subprocess.run(["git", "-C", str(KIT_REPO), "archive", self.kit_commit, "plugins/harness"],
                                      capture_output=True, check=True).stdout
                 subprocess.run(["tar", "-x", "-C", str(tmp)], input=tar, check=True)
                 try:
@@ -146,7 +154,9 @@ class Run:
                 except OSError:
                     shutil.rmtree(tmp, ignore_errors=True)
             self.write_kit_claude_md(kit / "plugins/harness/skills/harness/templates/CLAUDE.md")
-            if self.arm == "C":
+            if self.arm == "H":
+                assert (kit / "plugins/harness/hooks/hooks.json").is_file(), f"{self.kit_commit}: no hook declared"
+            if self.arm in ("C", "H"):
                 self.plugin = kit / "plugins/harness"
         git(self.ws, "init", "-q", "-b", "main")
         git(self.ws, "add", "-A")
@@ -183,34 +193,55 @@ class Run:
             "See `docs/agents/domain.md`.\n")
 
     def write_kit_claude_md(self, template):
-        """What the kit's setup skill writes for these single-package repos: the template, filled."""
+        """What the kit's setup skill writes for these single-package repos: the template, filled.
+
+        The 3.x template carries the flow block (N, C); the 4.x one carries the marker instead and the hook
+        supplies the flow (H). Both are filled with the same lines."""
         t = template.read_text()
+        hook_kit = KIT_MARKER in t.splitlines()
+        assert hook_kit == (self.arm == "H"), f"arm {self.arm} with a {'hook' if hook_kit else 'block'} kit template"
         name = re.search(r'^name = "([^"]+)"', (self.ws / "pyproject.toml").read_text(), re.M).group(1)
         readme = (self.ws / "README.md").read_text().split("\n\n")[1].strip()
+        commands = "python3 -m pytest -q        # single test: python3 -m pytest tests/test_x.py::test_y"
         fills = [
             ("# <project>", f"# {name}"),
             ("<2–4 lines: what this is, who uses it, what \"done\" usually means here. No marketing.>", readme),
-            ("<install>\n<test>                 # and the single-test form, e.g. pytest tests/test_x.py::test_y\n"
-             "<lint / format / typecheck>\n<run, if there is one>",
-             "python3 -m pytest -q        # single test: python3 -m pytest tests/test_x.py::test_y"),
-            ("Done = these exit 0. <Multi-component: this is the whole-repo check; each component's own\n"
-             "commands are in its CLAUDE.md, loaded when you work there.> <CI-only or service-dependent suites:\n"
-             "name them here with what they need.>", "Done = this exits 0."),
             ("<update the test or schema a change touches>", "update the tests a change touches"),
             ("<migrations · new dependencies · anything under infra/>", "new dependencies"),
             ("<commit secrets · edit vendor/ · force-push>", "commit secrets · force-push"),
-            (" <multi-context: `GLOSSARY-MAP.md` points to each context>", ""),
-            (" <or the decision log this project already keeps>", ""),
         ]
+        if hook_kit:
+            fills += [
+                ("<install>\n<test>                 # the whole repo; a single test: e.g. pytest tests/test_x.py::test_y\n"
+                 "<lint / format / typecheck>\n<run, if there is one>", commands),
+                ("Done = these exit 0: the whole-repo check. <Multi-component: each component's own commands are in\n"
+                 "its CLAUDE.md, loaded when work touches it.> <CI-only checks, or ones that need a service or\n"
+                 "credentials: name them here with what they need.>", "Done = this exits 0."),
+            ]
+        else:
+            fills += [
+                ("<install>\n<test>                 # and the single-test form, e.g. pytest tests/test_x.py::test_y\n"
+                 "<lint / format / typecheck>\n<run, if there is one>", commands),
+                ("Done = these exit 0. <Multi-component: this is the whole-repo check; each component's own\n"
+                 "commands are in its CLAUDE.md, loaded when you work there.> <CI-only or service-dependent suites:\n"
+                 "name them here with what they need.>", "Done = this exits 0."),
+                (" <multi-context: `GLOSSARY-MAP.md` points to each context>", ""),
+                (" <or the decision log this project already keeps>", ""),
+            ]
         for a, b in fills:
             assert a in t, a[:50]
             t = t.replace(a, b)
-        assert "<" not in re.sub(r"<slug>|<ref>", "", t.split("## How we work")[0]), "unfilled placeholder"
+        head = t.split("## How we work")[0].replace(KIT_MARKER, "")
+        assert "<" not in re.sub(r"<slug>|<ref>", "", head), "unfilled placeholder"
+        if hook_kit:
+            assert not re.search(r"^##\s+(How we work|Project knowledge)\s*$", t, re.M), "flow block in a hook-kit template"
         (self.ws / "CLAUDE.md").write_text(t)
 
     # ---------- claude calls ----------
     def claude(self, prompt, *, session, resume, settings, label, model=MODEL, effort=EFFORT, role="dev"):
         self.calls += 1
+        if role == "dev" and session not in self.dev_sessions:
+            self.dev_sessions.append(session)
         args = ["claude", "-p", "--output-format", "json", "--model", model, "--effort", effort,
                 "--setting-sources", "project,local", "--settings", str(settings)]
         if self.plugin and role == "dev":
@@ -334,6 +365,12 @@ class Run:
         self.stage("build", f"/harness:task {self.brief}", session=s, resume=False, settings=self.s_dev,
                    user_desc=deliver("Scope: the whole feature. You typed your request. When the developer reports the feature as built, answer done."))
 
+    def arm_H(self):
+        """The 4.x kit: CLAUDE.md with the marker, the plugin's SessionStart hook supplies the flow; the brief, nothing else."""
+        s = str(uuid.uuid4())
+        self.stage("build", self.brief, session=s, resume=False, settings=self.s_dev,
+                   user_desc=deliver("Scope: the whole feature. You typed your request. When the developer reports the feature as built, answer done."))
+
     def arm_V(self):
         s = str(uuid.uuid4())
         self.stage("build", self.brief, session=s, resume=False, settings=self.s_dev,
@@ -452,6 +489,32 @@ class Run:
         self.meta["scored_branch"] = git(self.ws, "rev-parse", "--abbrev-ref", "HEAD")
 
     # ---------- finish ----------
+    def keep_session_start(self):
+        """Each dev session's SessionStart lines, verbatim, into sessions/<id>.jsonl: the evidence of what a hook
+        supplied. The rest of the transcript stays out of the record — it carries the account's identity."""
+        slug = re.sub(r"[^A-Za-z0-9]", "-", str(self.ws))
+        kept = {}
+        for sid in self.dev_sessions:
+            found = [PROJECTS / slug / f"{sid}.jsonl"] + sorted(PROJECTS.glob(f"*/{sid}.jsonl"))
+            src = next((f for f in found if f.is_file()), None)
+            if src is None:
+                kept[sid] = None
+                continue
+            lines, flow = [], 0
+            for line in src.read_text(errors="replace").splitlines():
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                a = e.get("attachment") or {}
+                if e.get("type") == "attachment" and a.get("hookEvent") == "SessionStart":
+                    lines.append(line)
+                    flow += a.get("type") == "hook_additional_context"
+            (self.out / "sessions").mkdir(exist_ok=True)
+            (self.out / "sessions" / f"{sid}.jsonl").write_text("".join(l + "\n" for l in lines))
+            kept[sid] = flow
+        self.meta["session_start_context"] = kept  # session -> SessionStart additionalContext entries (None: no transcript)
+
     def finish(self, t0):
         self.meta["wall_s"] = round(time.time() - t0, 1)
         git(self.ws, "add", "-A", check=False)
@@ -460,6 +523,7 @@ class Run:
         git(self.ws, "reset", "-q", check=False)
         (self.out / "final.patch").write_text(patch)
         (self.out / "transcript.md").write_text("\n".join(self.transcript))
+        self.keep_session_start()
         self.meta["workspace"] = str(self.ws)
         self.meta["base"] = self.base
         (self.out / "meta.json").write_text(json.dumps(self.meta, ensure_ascii=False, indent=1))
@@ -477,7 +541,7 @@ class Run:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", required=True)
-    ap.add_argument("--arm", required=True, choices=["V", "R", "P", "S", "F", "N", "C"])
+    ap.add_argument("--arm", required=True, choices=["V", "R", "P", "S", "F", "N", "C", "H"])
     ap.add_argument("--rep", required=True, type=int)
     a = ap.parse_args()
     Run(a.task, a.arm, a.rep).go()

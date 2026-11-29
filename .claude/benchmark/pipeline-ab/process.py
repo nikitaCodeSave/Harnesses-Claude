@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Process metrics for the N / C arms (README, "Стенд «команды кита»").
+"""Process metrics for the N / C / H arms (README, "Стенд «команды кита»" and "Поток из хука вместо блока").
 
   process.py [results dir]   — one row per run, then a per-task/arm summary
 
@@ -49,7 +49,7 @@ def main():
                   f"evidence={m['evidence']!s:5} acceptance={m['acceptance']} turns={m['turns']}")
     print("\n| task | arm | n | interview | spec | evidence | 100% acceptance |\n|---|---|---|---|---|---|---|")
     for task in sorted({r["task"] for r in rows}):
-        for arm in "NC":
+        for arm in "NCH":
             rs = [r for r in rows if r["task"] == task and r["run"].startswith(arm + "-")]
             if rs:
                 c = lambda k: sum(1 for r in rs if r[k])
