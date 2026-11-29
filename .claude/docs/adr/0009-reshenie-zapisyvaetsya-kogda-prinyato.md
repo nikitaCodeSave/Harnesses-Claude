@@ -1,4 +1,4 @@
-Status: accepted
+Status: superseded by 0013
 
 # 9. Решение записывается, когда принято; `/harness:wrap` ловит пропущенное
 
