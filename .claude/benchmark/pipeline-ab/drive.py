@@ -10,6 +10,8 @@ Arms (see README.md):
   C  kit commands   — the same CLAUDE.md plus the harness plugin; the brief typed as /harness:task <brief>
   H  kit hook       — the 4.x kit's root CLAUDE.md (the marker, no flow block) plus the harness plugin, whose
                       SessionStart hook supplies the flow; the brief, nothing else
+  M  flow moved     — H with one change: the hook's flow text sits in CLAUDE.md, and the plugin is loaded with
+                      its hooks switched off; the brief, nothing else
 
 Every human turn is played by a user simulator that holds the task's private NOTES.md.
 Workspaces live outside the repo; only logs, the final patch and meta land in results/.
@@ -112,12 +114,15 @@ class Run:
         self.calls = 0
         self.transcript = []
         self.dev_sessions = []
-        self.kit_commit = KIT_HOOK_COMMIT if arm == "H" else KIT_COMMIT
+        self.kit_commit = KIT_HOOK_COMMIT if arm in ("H", "M") else KIT_COMMIT
         version = subprocess.run(["claude", "--version"], capture_output=True, text=True, env=ENV).stdout.strip()
         self.meta = {"task": task, "arm": arm, "rep": rep, "model": MODEL, "effort": EFFORT, "user_mode": USER_MODE,
                      "user_model": USER_MODEL, "pocock_commit": POCOCK_COMMIT if arm == "P" else None,
                      "kit_commit": self.kit_commit if arm in ("N", "C", "H") else None,
                      "claude_version": version, "stages": [], "errors": []}
+        if arm == "M":  # not a kit as it ships: the hook kit's text and plugin, rearranged
+            self.meta["flow_commit"] = self.kit_commit
+            self.meta["plugin"] = f"harness {self.kit_commit}, hooks switched off"
         self.user_session = None
 
     # ---------- setup ----------
@@ -141,7 +146,7 @@ class Run:
                 except OSError:
                     shutil.rmtree(tmp, ignore_errors=True)
             self.apply_pocock_setup()
-        if self.arm in ("N", "C", "H"):
+        if self.arm in ("N", "C", "H", "M"):
             kit = WORK / f"harness-{self.kit_commit}"
             if not kit.exists():
                 tmp = WORK / f"harness-{self.kit_commit}.tmp-{os.getpid()}"
@@ -154,10 +159,15 @@ class Run:
                 except OSError:
                     shutil.rmtree(tmp, ignore_errors=True)
             self.write_kit_claude_md(kit / "plugins/harness/skills/harness/templates/CLAUDE.md")
-            if self.arm == "H":
+            if self.arm in ("H", "M"):
                 assert (kit / "plugins/harness/hooks/hooks.json").is_file(), f"{self.kit_commit}: no hook declared"
             if self.arm in ("C", "H"):
                 self.plugin = kit / "plugins/harness"
+            if self.arm == "M":
+                flow = (kit / "plugins/harness/hooks/flow.md").read_text().strip()
+                md = self.ws / "CLAUDE.md"
+                md.write_text(md.read_text().rstrip("\n") + "\n\n" + flow + "\n")
+                self.plugin = self.plugin_without_hooks(kit / "plugins/harness")
         git(self.ws, "init", "-q", "-b", "main")
         git(self.ws, "add", "-A")
         git(self.ws, "commit", "-q", "-m", "base")
@@ -176,6 +186,20 @@ class Run:
                                        DENY_OUTSIDE + ["Write", "Edit", "NotebookEdit"])
         self.s_user = write_settings(cfg / "user.json", ["Read", "Glob", "Grep"],
                                      DENY_OUTSIDE + ["Write", "Edit", "NotebookEdit", "Bash", "Agent", "Skill"])
+
+    def plugin_without_hooks(self, plugin):
+        """A copy of the plugin whose hooks.json declares nothing: commands and skills as shipped, no hook."""
+        dest = WORK / f"harness-{self.kit_commit}-nohooks"
+        if not dest.exists():
+            tmp = WORK / f"harness-{self.kit_commit}-nohooks.tmp-{os.getpid()}"
+            shutil.copytree(plugin, tmp)
+            (tmp / "hooks/hooks.json").write_text(json.dumps({"hooks": {}}, indent=2) + "\n")
+            try:
+                tmp.rename(dest)
+            except OSError:
+                shutil.rmtree(tmp, ignore_errors=True)
+        assert json.loads((dest / "hooks/hooks.json").read_text()) == {"hooks": {}}
+        return dest
 
     def apply_pocock_setup(self):
         """What /setup-matt-pocock-skills writes for a local-markdown tracker (run once per repo)."""
@@ -199,7 +223,7 @@ class Run:
         supplies the flow (H). Both are filled with the same lines."""
         t = template.read_text()
         hook_kit = KIT_MARKER in t.splitlines()
-        assert hook_kit == (self.arm == "H"), f"arm {self.arm} with a {'hook' if hook_kit else 'block'} kit template"
+        assert hook_kit == (self.arm in ("H", "M")), f"arm {self.arm} with a {'hook' if hook_kit else 'block'} kit template"
         name = re.search(r'^name = "([^"]+)"', (self.ws / "pyproject.toml").read_text(), re.M).group(1)
         readme = (self.ws / "README.md").read_text().split("\n\n")[1].strip()
         commands = "python3 -m pytest -q        # single test: python3 -m pytest tests/test_x.py::test_y"
@@ -367,6 +391,12 @@ class Run:
 
     def arm_H(self):
         """The 4.x kit: CLAUDE.md with the marker, the plugin's SessionStart hook supplies the flow; the brief, nothing else."""
+        s = str(uuid.uuid4())
+        self.stage("build", self.brief, session=s, resume=False, settings=self.s_dev,
+                   user_desc=deliver("Scope: the whole feature. You typed your request. When the developer reports the feature as built, answer done."))
+
+    def arm_M(self):
+        """H's text moved into CLAUDE.md, the plugin without its hooks; the brief, nothing else."""
         s = str(uuid.uuid4())
         self.stage("build", self.brief, session=s, resume=False, settings=self.s_dev,
                    user_desc=deliver("Scope: the whole feature. You typed your request. When the developer reports the feature as built, answer done."))
@@ -541,7 +571,7 @@ class Run:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", required=True)
-    ap.add_argument("--arm", required=True, choices=["V", "R", "P", "S", "F", "N", "C", "H"])
+    ap.add_argument("--arm", required=True, choices=["V", "R", "P", "S", "F", "N", "C", "H", "M"])
     ap.add_argument("--rep", required=True, type=int)
     a = ap.parse_args()
     Run(a.task, a.arm, a.rep).go()

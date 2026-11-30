@@ -49,7 +49,7 @@ def main():
                   f"evidence={m['evidence']!s:5} acceptance={m['acceptance']} turns={m['turns']}")
     print("\n| task | arm | n | interview | spec | evidence | 100% acceptance |\n|---|---|---|---|---|---|---|")
     for task in sorted({r["task"] for r in rows}):
-        for arm in "NCH":
+        for arm in "NCHM":
             rs = [r for r in rows if r["task"] == task and r["run"].startswith(arm + "-")]
             if rs:
                 c = lambda k: sum(1 for r in rs if r[k])
