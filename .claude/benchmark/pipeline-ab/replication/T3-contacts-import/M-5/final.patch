@@ -1,0 +1,759 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..6c56ff1
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,2 @@
++__pycache__/
++.pytest_cache/
+diff --git a/README.md b/README.md
+index 59c556f..c6ef823 100644
+--- a/README.md
++++ b/README.md
+@@ -14,6 +14,7 @@ src/contactbook/
+   repository.py  InMemoryContactRepository, keyed by case-insensitive email
+   service.py     ContactBook, use cases on top of a repository
+   export.py      CSV export
++  importer.py    CSV import (create or update per row, with a report); rules in docs/specs/csv-import.md
+ ```
+ 
+ Store only normalised values: go through `validation.py` (or `Contact.create`) rather
+diff --git a/docs/specs/csv-import.md b/docs/specs/csv-import.md
+new file mode 100644
+index 0000000..8e14b94
+--- /dev/null
++++ b/docs/specs/csv-import.md
+@@ -0,0 +1,125 @@
++# CSV import
++
++## What and why
++
++Sales keeps leads in spreadsheets and wants to load a whole CSV file into contactbook
++instead of adding contacts one by one. `import_contacts` reads a CSV file with the same
++columns as our export (`name,email,phone,tags`), creates or updates contacts in a
++repository, and returns a report of what happened per row, so sales can fix the rows that
++failed and re-upload them.
++
++## Interface (fixed by the owner, verbatim)
++
++- `src/contactbook/importer.py`: `import_contacts(repo: InMemoryContactRepository, data: str | bytes) -> ImportReport`
++  where `data` is the file content: raw bytes as read from disk, or already-decoded text.
++- `ImportReport` (dataclass, same module): `created: list[str]`, `updated: list[str]` (normalised
++  emails), `errors: list[RowIssue]`, `warnings: list[RowIssue]`.
++- `RowIssue` (dataclass, same module): `row: int`, `column: str | None`, `message: str`.
++- `ImportFileError(ContactError)` in `src/contactbook/errors.py`, raised when the file as a whole
++  can't be imported.
++
++All four names are also exported from the `contactbook` package.
++
++## Acceptance criteria
++
++File level (these raise `ImportFileError`, and nothing is written to the repo):
++
++- [ ] Bytes that are not valid UTF-8 raise `ImportFileError`. The message tells the user to
++      re-save the file as "CSV UTF-8".
++- [ ] A UTF-8 BOM is accepted, both at the start of bytes and as the first character of
++      `str` data.
++- [ ] An empty file, or one with no header row, raises `ImportFileError`.
++- [ ] A header without `email` raises `ImportFileError`.
++- [ ] A header without `name` raises `ImportFileError`, unless it has both `first_name` and
++      `last_name`.
++- [ ] A file with more than 1000 contact rows raises `ImportFileError`, and no row is
++      imported. Blank rows don't count towards the limit. Exactly 1000 is allowed.
++- [ ] A file the csv module can't parse raises `ImportFileError`. This includes an
++      unclosed quote and text after a closing quote (`"Ann" Lee`). The message names the
++      line where the broken row starts.
++
++Header:
++
++- [ ] Row 1 is the header. Columns can come in any order. Header cells are matched
++      ignoring case and surrounding whitespace.
++- [ ] `phone` and `tags` columns are optional.
++- [ ] An unknown column is never an error. It gives a warning with `row=1` and `column` set
++      to the column's name, and its cells are ignored.
++- [ ] When `name` is absent and both `first_name` and `last_name` are present, the name is
++      `first_name + " " + last_name`. Whitespace is then normalised by `validate_name`, so
++      one blank half gives just the other half.
++
++Rows:
++
++- [ ] `RowIssue.row` is the spreadsheet row number: the header is row 1, and the first
++      contact is row 2.
++- [ ] Empty lines, and rows where every cell is empty or only whitespace (such as `,,,`),
++      are skipped silently but still counted in row numbers.
++- [ ] A new email creates a contact. Its normalised email goes into `created`.
++- [ ] An email already in the repo updates that contact. Its normalised email goes into
++      `updated`. On update:
++      - the name is overwritten;
++      - an empty phone cell, or no phone column, keeps the existing phone; a non-empty one
++        replaces it;
++      - the file's tags are added to the existing tags (union), and no tag is ever removed.
++- [ ] Tags are split on `;`. Empty pieces (`lead;`, `a;;b`) are ignored.
++- [ ] A row with any invalid field (name, email, phone or a single tag) is not written. It
++      gives one error per invalid field, with `column` set to that column and `message`
++      set to the validator's message.
++- [ ] Partial import: valid rows are written even when other rows have errors.
++- [ ] The same normalised email appearing again in a file, after a row with that email
++      was already imported from this file, gives an error on the later row naming the
++      earlier one. The earlier row wins.
++- [ ] A header-only file returns an empty report.
++- [ ] Importing a file produced by `export_csv` into an empty repo recreates the same
++      contacts.
++
++## Decisions
++
++- **Partial import over all-or-nothing.** Sales can get most of a file in and re-upload
++  just the failed rows. Re-uploading the whole file is safe too, because existing
++  contacts are updated. All-or-nothing was rejected because one typo would block the
++  whole file. A `strict` flag was rejected because it changes the fixed interface.
++- **Existing email → update, not error.** The interface has `updated`.
++- **An empty phone keeps the stored phone.** Otherwise a sheet without phones would wipe
++  every stored phone. The cost is that an import can't clear a phone.
++- **Tags are merged (union), not replaced.** An import never loses data. The cost is that
++  re-importing an export is not an exact restore if tags were removed in between.
++- **Duplicate email in the file: the first row wins, later rows are errors.** This was
++  chosen over "last wins with a warning" and over merging rows. A first row that failed
++  validation doesn't count as an occurrence, so a corrected copy further down still
++  imports.
++- **An invalid tag rejects the whole row, rather than dropping the tag with a warning.**
++  This matches the package rule "never store a value that has not been through a
++  validator", and a dropped tag would be easy to miss.
++- **All field errors in a row are reported, not only the first.** Sales can fix the row in
++  one pass.
++- **UTF-8 only, with no cp1252 fallback.** Guessing a code page could silently store
++  mis-decoded names. (Owner's call.)
++- **Comma only.** There is no special detection of `;`-delimited files: such a file fails
++  the header check and raises `ImportFileError` anyway. (Owner doesn't mind.)
++- **`first_name` and `last_name` count as `name`.** The owner's address-book export writes
++  those. When `name` is also present, `name` is used, and `first_name`/`last_name` (one
++  or both) are ignored with no unknown-column warning. A name error from the pair is reported on column
++  `first_name`.
++- **Broken quoting fails the whole file rather than one row.** In lenient mode, an
++  unclosed quote silently swallows every later row into one cell. After a quoting error
++  the row boundaries are unknown, so the file is rejected. Excel and `export_csv` never
++  produce such files.
++- **Row numbers are csv records, not physical lines.** A quoted cell with an embedded
++  newline is one spreadsheet row, and that's what sales sees.
++- **Wrong cell count (owner doesn't mind).** Missing trailing cells are read as empty, and
++  extra cells are ignored.
++- **Duplicate header columns (owner doesn't mind).** The first occurrence is used.
++- **A row identical to the stored contact (owner doesn't mind).** It is listed in
++  `updated`.
++- **1000-row cap.** Rows are parsed and counted before anything is written, so an
++  oversized file writes nothing.
++
++## Non-goals
++
++- No CLI or HTTP endpoint (another package).
++- No sync mode that deletes contacts missing from the file.
++- No dry-run.
++- No delimiter or encoding sniffing.
++- No row limit configuration.
+diff --git a/src/contactbook/__init__.py b/src/contactbook/__init__.py
+index 016d153..ca41b4e 100644
+--- a/src/contactbook/__init__.py
++++ b/src/contactbook/__init__.py
+@@ -4,8 +4,10 @@ from .errors import (
+     ContactError,
+     ContactNotFoundError,
+     DuplicateContactError,
++    ImportFileError,
+     ValidationError,
+ )
++from .importer import ImportReport, RowIssue, import_contacts
+ from .models import Contact
+ from .repository import InMemoryContactRepository
+ from .service import ContactBook
+@@ -18,6 +20,10 @@ __all__ = [
+     "ContactError",
+     "ContactNotFoundError",
+     "DuplicateContactError",
++    "ImportFileError",
++    "ImportReport",
+     "InMemoryContactRepository",
++    "RowIssue",
+     "ValidationError",
++    "import_contacts",
+ ]
+diff --git a/src/contactbook/errors.py b/src/contactbook/errors.py
+index 8d435b2..b297b0b 100644
+--- a/src/contactbook/errors.py
++++ b/src/contactbook/errors.py
+@@ -32,6 +32,13 @@ class DuplicateContactError(ContactError):
+         self.email = email
+ 
+ 
++class ImportFileError(ContactError):
++    """A file can't be imported at all (encoding, header, size).
++
++    Problems with single rows are reported in the ImportReport instead.
++    """
++
++
+ class ContactNotFoundError(ContactError):
+     """No contact with this email."""
+ 
+diff --git a/src/contactbook/importer.py b/src/contactbook/importer.py
+new file mode 100644
+index 0000000..45d173c
+--- /dev/null
++++ b/src/contactbook/importer.py
+@@ -0,0 +1,208 @@
++"""CSV import of contacts.
++
++Reads files with the columns of ``export.export_csv`` and creates or updates
++contacts. Problems with single rows are collected in the ImportReport and the
++other rows are still imported; ImportFileError means nothing was imported.
++See docs/specs/csv-import.md for the rules.
++"""
++
++from __future__ import annotations
++
++import csv
++import io
++from collections.abc import Callable
++from dataclasses import dataclass, field
++from typing import TypeVar
++
++from .errors import ImportFileError, ValidationError
++from .export import TAG_SEPARATOR
++from .models import Contact
++from .repository import InMemoryContactRepository
++from .validation import normalize_email, normalize_phone, normalize_tags, validate_name
++
++MAX_IMPORT_ROWS = 1000
++"""Most contact rows (blank rows not counted) one file may hold."""
++
++_BOM = chr(0xFEFF)  # byte order mark, as Excel writes it
++_KNOWN_COLUMNS = ("name", "email", "phone", "tags", "first_name", "last_name")
++_HEADER_ROW = 1
++
++T = TypeVar("T")
++
++
++@dataclass
++class RowIssue:
++    """A problem with one row (1-based, header is row 1) and optionally one column."""
++
++    row: int
++    column: str | None
++    message: str
++
++
++@dataclass
++class ImportReport:
++    """What an import did; emails are normalised and in file order."""
++
++    created: list[str] = field(default_factory=list)
++    updated: list[str] = field(default_factory=list)
++    errors: list[RowIssue] = field(default_factory=list)
++    warnings: list[RowIssue] = field(default_factory=list)
++
++
++def import_contacts(repo: InMemoryContactRepository, data: str | bytes) -> ImportReport:
++    """Create or update a contact for every valid row of a CSV file.
++
++    ``data`` is the file content, as UTF-8 bytes or as text. Rows with an email
++    already in ``repo`` update that contact: the name is replaced, a non-empty
++    phone replaces the stored one and tags are added to the stored ones.
++    Raises ImportFileError when the file as a whole can't be imported; in that
++    case ``repo`` is left untouched.
++    """
++    rows = _read_rows(_decode(data))
++    if not rows:
++        raise ImportFileError("the file is empty")
++    if _is_blank(rows[0]):
++        raise ImportFileError("row 1 must be the header with the column names")
++
++    report = ImportReport()
++    columns = _Columns.from_header(rows[0], report)
++    contact_rows = [
++        (number, cells)
++        for number, cells in enumerate(rows[1:], start=_HEADER_ROW + 1)
++        if not _is_blank(cells)
++    ]
++    if len(contact_rows) > MAX_IMPORT_ROWS:
++        raise ImportFileError(
++            f"the file has {len(contact_rows)} contact rows; "
++            f"at most {MAX_IMPORT_ROWS} can be imported at once"
++        )
++
++    imported_at: dict[str, int] = {}
++    for number, cells in contact_rows:
++        _import_row(repo, columns, number, cells, report, imported_at)
++    return report
++
++
++def _decode(data: str | bytes) -> str:
++    if isinstance(data, str):
++        text = data
++    elif isinstance(data, (bytes, bytearray, memoryview)):
++        try:
++            text = bytes(data).decode("utf-8")
++        except UnicodeDecodeError:
++            raise ImportFileError(
++                'the file is not UTF-8 text; re-save it as "CSV UTF-8" and try again'
++            ) from None
++    else:
++        raise TypeError(f"data must be str or bytes, not {type(data).__name__}")
++    return text.removeprefix(_BOM)
++
++
++def _read_rows(text: str) -> list[list[str]]:
++    # strict: an unclosed quote would otherwise swallow every row after it.
++    reader = csv.reader(io.StringIO(text, newline=""), strict=True)
++    rows: list[list[str]] = []
++    while True:
++        start_line = reader.line_num + 1
++        try:
++            rows.append(next(reader))
++        except StopIteration:
++            return rows
++        except csv.Error as exc:
++            raise ImportFileError(
++                f"the file is not valid CSV near line {start_line}: {exc}"
++            ) from None
++
++
++def _is_blank(cells: list[str]) -> bool:
++    return all(not cell.strip() for cell in cells)
++
++
++@dataclass(frozen=True)
++class _Columns:
++    """Where each known column is in a row, read from the header."""
++
++    index: dict[str, int]
++    name_from_parts: bool
++
++    @classmethod
++    def from_header(cls, header: list[str], report: ImportReport) -> _Columns:
++        index: dict[str, int] = {}
++        for position, raw in enumerate(header):
++            title = raw.strip()
++            key = title.lower()
++            if key in _KNOWN_COLUMNS:
++                index.setdefault(key, position)
++            elif title:
++                report.warnings.append(
++                    RowIssue(_HEADER_ROW, title, "unknown column, its values are ignored")
++                )
++
++        name_from_parts = "name" not in index and {"first_name", "last_name"} <= index.keys()
++        missing = []
++        if "name" not in index and not name_from_parts:
++            missing.append("'name' (or 'first_name' and 'last_name')")
++        if "email" not in index:
++            missing.append("'email'")
++        if missing:
++            raise ImportFileError(f"the header has no column {' or '.join(missing)}")
++        return cls(index, name_from_parts)
++
++    def cell(self, cells: list[str], column: str) -> str:
++        position = self.index.get(column)
++        if position is None or position >= len(cells):
++            return ""
++        return cells[position]
++
++
++def _import_row(
++    repo: InMemoryContactRepository,
++    columns: _Columns,
++    number: int,
++    cells: list[str],
++    report: ImportReport,
++    imported_at: dict[str, int],
++) -> None:
++    issues: list[RowIssue] = []
++
++    def check(column: str, normalise: Callable[[str], T], raw: str) -> T | None:
++        try:
++            return normalise(raw)
++        except ValidationError as exc:
++            issues.append(RowIssue(number, column, exc.message))
++            return None
++
++    if columns.name_from_parts:
++        raw_name = f"{columns.cell(cells, 'first_name')} {columns.cell(cells, 'last_name')}"
++        name = check("first_name", validate_name, raw_name)
++    else:
++        name = check("name", validate_name, columns.cell(cells, "name"))
++    email = check("email", normalize_email, columns.cell(cells, "email"))
++    raw_phone = columns.cell(cells, "phone")
++    phone = check("phone", normalize_phone, raw_phone) if raw_phone.strip() else None
++    raw_tags = [tag for tag in columns.cell(cells, "tags").split(TAG_SEPARATOR) if tag.strip()]
++    tags = check("tags", normalize_tags, raw_tags)
++
++    if email is not None and email in imported_at:
++        issues.append(
++            RowIssue(number, "email", f"duplicate of row {imported_at[email]}, row ignored")
++        )
++    if issues or name is None or email is None or tags is None:
++        report.errors.extend(issues)
++        return
++
++    existing = repo.find(email)
++    if existing is None:
++        repo.add(Contact(name=name, email=email, phone=phone, tags=tags))
++        report.created.append(email)
++    else:
++        repo.update(
++            Contact(
++                name=name,
++                email=existing.email,
++                phone=phone if phone is not None else existing.phone,
++                tags=existing.tags | tags,
++            )
++        )
++        report.updated.append(email)
++    imported_at[email] = number
+diff --git a/tests/test_importer.py b/tests/test_importer.py
+new file mode 100644
+index 0000000..908059e
+--- /dev/null
++++ b/tests/test_importer.py
+@@ -0,0 +1,344 @@
++import pytest
++
++from contactbook import ContactError
++from contactbook.errors import ImportFileError
++from contactbook.export import export_csv
++from contactbook.importer import MAX_IMPORT_ROWS, ImportReport, RowIssue, import_contacts
++from contactbook.models import Contact
++from contactbook.repository import InMemoryContactRepository
++
++BOM = chr(0xFEFF)
++HEADER = "name,email,phone,tags\n"
++
++
++def repo_with(*contacts):
++    return InMemoryContactRepository(contacts)
++
++
++# --- file level -------------------------------------------------------------
++
++
++def test_import_file_error_is_a_contact_error():
++    assert issubclass(ImportFileError, ContactError)
++
++
++def test_invalid_utf8_raises_and_asks_for_csv_utf8():
++    repo = repo_with()
++    data = (HEADER + "Jos\xe9 Ruiz,jose@example.com,,\n").encode("cp1252")
++    with pytest.raises(ImportFileError, match='"CSV UTF-8"'):
++        import_contacts(repo, data)
++    assert len(repo) == 0
++
++
++def test_utf8_bytes_with_bom_are_accepted():
++    data = (HEADER + "Jos\xe9 Ruiz,jose@example.com,,\n").encode("utf-8-sig")
++    repo = repo_with()
++    report = import_contacts(repo, data)
++    assert report.created == ["jose@example.com"]
++    assert repo.get("jose@example.com").name == "Jos\xe9 Ruiz"
++    assert report.warnings == []
++
++
++def test_text_starting_with_bom_is_accepted():
++    report = import_contacts(repo_with(), BOM + HEADER + "Ann Lee,ann@example.com,,\n")
++    assert report.created == ["ann@example.com"]
++    assert report.warnings == []
++
++
++@pytest.mark.parametrize("data", ["", b"", BOM, b"\xef\xbb\xbf"])
++def test_empty_file_raises(data):
++    with pytest.raises(ImportFileError):
++        import_contacts(repo_with(), data)
++
++
++def test_blank_first_row_raises():
++    with pytest.raises(ImportFileError, match="header"):
++        import_contacts(repo_with(), "\n" + HEADER + "Ann Lee,ann@example.com,,\n")
++
++
++def test_header_without_email_raises():
++    with pytest.raises(ImportFileError, match="email"):
++        import_contacts(repo_with(), "name,phone\nAnn Lee,5551234567\n")
++
++
++@pytest.mark.parametrize(
++    "header", ["email,phone", "first_name,email", "last_name,email", "email,fullname"]
++)
++def test_header_without_name_or_both_name_parts_raises(header):
++    with pytest.raises(ImportFileError, match="name"):
++        import_contacts(repo_with(), header + "\n")
++
++
++def test_more_than_max_rows_raises_and_imports_nothing():
++    rows = "".join(f"P{i},p{i}@example.com,,\n" for i in range(MAX_IMPORT_ROWS + 1))
++    repo = repo_with()
++    with pytest.raises(ImportFileError, match=str(MAX_IMPORT_ROWS)):
++        import_contacts(repo, HEADER + rows)
++    assert len(repo) == 0
++
++
++def test_max_rows_is_1000():
++    assert MAX_IMPORT_ROWS == 1000
++
++
++def test_exactly_max_rows_plus_blank_rows_is_accepted():
++    rows = "".join(f"P{i},p{i}@example.com,,\n,,,\n\n" for i in range(MAX_IMPORT_ROWS))
++    report = import_contacts(repo_with(), HEADER + rows)
++    assert len(report.created) == MAX_IMPORT_ROWS
++
++
++def test_invalid_rows_count_towards_the_limit():
++    rows = "".join(f"P{i},not-an-email,,\n" for i in range(MAX_IMPORT_ROWS + 1))
++    with pytest.raises(ImportFileError):
++        import_contacts(repo_with(), HEADER + rows)
++
++
++@pytest.fixture
++def tiny_csv_field_limit():
++    import csv
++
++    old = csv.field_size_limit(10)
++    yield
++    csv.field_size_limit(old)
++
++
++def test_unparseable_csv_raises(tiny_csv_field_limit):
++    with pytest.raises(ImportFileError, match="CSV"):
++        import_contacts(repo_with(), HEADER + "Ann Lee is a very long name,ann@example.com,,\n")
++
++
++@pytest.mark.parametrize(
++    "rows",
++    [
++        '"Ann Lee,ann@example.com,,\nBob,bob@example.com,,\n',
++        '"Ann" Lee,ann@example.com,,\nBob,bob@example.com,,\n',
++    ],
++)
++def test_broken_quotes_raise_instead_of_swallowing_rows(rows):
++    repo = repo_with()
++    with pytest.raises(ImportFileError, match="line 2"):
++        import_contacts(repo, HEADER + rows)
++    assert len(repo) == 0
++
++
++def test_data_of_another_type_is_a_type_error():
++    with pytest.raises(TypeError):
++        import_contacts(repo_with(), 42)
++
++
++# --- header -----------------------------------------------------------------
++
++
++def test_columns_in_any_order_and_case_with_spaces():
++    data = " Tags ,EMAIL, Name \nvip,ann@example.com,Ann Lee\n"
++    repo = repo_with()
++    report = import_contacts(repo, data)
++    assert report.created == ["ann@example.com"]
++    assert repo.get("ann@example.com") == Contact.create(
++        name="Ann Lee", email="ann@example.com", tags=["vip"]
++    )
++
++
++def test_phone_and_tags_columns_are_optional():
++    repo = repo_with()
++    report = import_contacts(repo, "email,name\nann@example.com,Ann Lee\n")
++    assert report.created == ["ann@example.com"]
++    assert report.errors == []
++    assert repo.get("ann@example.com") == Contact.create(name="Ann Lee", email="ann@example.com")
++
++
++def test_unknown_column_is_a_warning_and_its_values_are_ignored():
++    repo = repo_with()
++    report = import_contacts(repo, "name,email,Company\nAnn Lee,ann@example.com,ACME\n")
++    assert report.created == ["ann@example.com"]
++    assert report.errors == []
++    assert report.warnings == [RowIssue(1, "Company", "unknown column, its values are ignored")]
++
++
++def test_blank_header_cells_give_no_warning():
++    report = import_contacts(repo_with(), "name,email,,\nAnn Lee,ann@example.com,,\n")
++    assert report.warnings == []
++
++
++def test_name_is_built_from_first_and_last_name():
++    repo = repo_with()
++    data = "first_name,last_name,email\n  Ann , Lee ,ann@example.com\nCher,,cher@example.com\n"
++    report = import_contacts(repo, data)
++    assert report.created == ["ann@example.com", "cher@example.com"]
++    assert report.warnings == []
++    assert repo.get("ann@example.com").name == "Ann Lee"
++    assert repo.get("cher@example.com").name == "Cher"
++
++
++def test_name_column_wins_over_name_parts():
++    repo = repo_with()
++    data = "first_name,last_name,name,email\nA,B,Ann Lee,ann@example.com\n"
++    report = import_contacts(repo, data)
++    assert repo.get("ann@example.com").name == "Ann Lee"
++    assert report.warnings == []
++
++
++def test_blank_name_parts_are_an_error_on_first_name():
++    report = import_contacts(repo_with(), "first_name,last_name,email\n , ,ann@example.com\n")
++    assert report.created == []
++    assert report.errors == [RowIssue(2, "first_name", "is required")]
++
++
++# --- rows -------------------------------------------------------------------
++
++
++def test_row_numbers_count_header_and_blank_rows():
++    data = HEADER + "Ann Lee,ann@example.com,,\n\n,,,\n , ,\t, \nBob,not-an-email,,\n"
++    report = import_contacts(repo_with(), data)
++    assert report.created == ["ann@example.com"]
++    assert [(e.row, e.column) for e in report.errors] == [(6, "email")]
++    assert report.warnings == []
++
++
++def test_quoted_newline_is_one_row():
++    data = HEADER + '"Ann\nLee",ann@example.com,,\nBob,bad,,\n'
++    report = import_contacts(repo_with(), data)
++    assert report.errors[0].row == 3
++
++
++def test_crlf_line_endings():
++    data = "name,email\r\nAnn Lee,ann@example.com\r\n\r\nBob,bad\r\n"
++    report = import_contacts(repo_with(), data)
++    assert report.created == ["ann@example.com"]
++    assert report.errors[0].row == 4
++
++
++def test_new_contact_is_created_with_normalised_values():
++    repo = repo_with()
++    data = HEADER + "  Ann   Lee ,  Ann@Example.COM ,+1 (555) 123-4567,Key Account; VIP;\n"
++    report = import_contacts(repo, data)
++    assert report == ImportReport(created=["ann@example.com"])
++    assert repo.get("ann@example.com") == Contact(
++        name="Ann Lee",
++        email="ann@example.com",
++        phone="+15551234567",
++        tags=frozenset({"key-account", "vip"}),
++    )
++
++
++def test_empty_tag_pieces_are_ignored():
++    repo = repo_with()
++    import_contacts(repo, HEADER + "Ann Lee,ann@example.com,,a;;b; ;\n")
++    assert repo.get("ann@example.com").tags == {"a", "b"}
++
++
++def test_existing_contact_is_updated():
++    repo = repo_with(
++        Contact.create(name="Ann", email="ann@example.com", phone="5550000000", tags=["lead"])
++    )
++    report = import_contacts(repo, HEADER + "Ann Lee,ANN@example.com,5551234567,vip\n")
++    assert report == ImportReport(updated=["ann@example.com"])
++    assert repo.get("ann@example.com") == Contact(
++        name="Ann Lee",
++        email="ann@example.com",
++        phone="5551234567",
++        tags=frozenset({"lead", "vip"}),
++    )
++    assert len(repo) == 1
++
++
++def test_empty_phone_cell_keeps_existing_phone():
++    repo = repo_with(Contact.create(name="Ann", email="ann@example.com", phone="5550000000"))
++    import_contacts(repo, HEADER + "Ann Lee,ann@example.com, ,\n")
++    assert repo.get("ann@example.com").phone == "5550000000"
++
++
++def test_missing_phone_and_tags_columns_keep_existing_values():
++    repo = repo_with(
++        Contact.create(name="Ann", email="ann@example.com", phone="5550000000", tags=["lead"])
++    )
++    import_contacts(repo, "name,email\nAnn Lee,ann@example.com\n")
++    assert repo.get("ann@example.com") == Contact(
++        name="Ann Lee", email="ann@example.com", phone="5550000000", tags=frozenset({"lead"})
++    )
++
++
++def test_invalid_row_reports_every_invalid_field_and_is_not_written():
++    repo = repo_with(Contact.create(name="Bob", email="bob@example.com", phone="5550000000"))
++    data = HEADER + " ,bob@example.com,12,ok;bad_tag\n"
++    report = import_contacts(repo, data)
++    assert report.created == report.updated == []
++    assert [(e.row, e.column) for e in report.errors] == [
++        (2, "name"),
++        (2, "phone"),
++        (2, "tags"),
++    ]
++    assert report.errors[0].message == "is required"
++    assert repo.get("bob@example.com").phone == "5550000000"
++
++
++def test_invalid_email_is_reported_on_email_column():
++    report = import_contacts(repo_with(), HEADER + "Ann Lee,,,\n")
++    assert report.errors == [RowIssue(2, "email", "is required")]
++
++
++def test_valid_rows_are_imported_despite_invalid_ones():
++    data = HEADER + "Ann Lee,ann@example.com,,\nBad,bad,,\nBob Stone,bob@example.com,,\n"
++    repo = repo_with()
++    report = import_contacts(repo, data)
++    assert report.created == ["ann@example.com", "bob@example.com"]
++    assert len(report.errors) == 1
++    assert len(repo) == 2
++
++
++def test_duplicate_email_in_file_first_row_wins():
++    repo = repo_with()
++    data = HEADER + "Ann Lee,ann@example.com,,\nAnn Other,ANN@example.com,,\n"
++    report = import_contacts(repo, data)
++    assert report.created == ["ann@example.com"]
++    assert report.updated == []
++    assert report.errors == [RowIssue(3, "email", "duplicate of row 2, row ignored")]
++    assert repo.get("ann@example.com").name == "Ann Lee"
++
++
++def test_duplicate_of_an_existing_contact_is_updated_once():
++    repo = repo_with(Contact.create(name="Ann", email="ann@example.com"))
++    data = HEADER + "Ann Lee,ann@example.com,,\nAnn Other,ann@example.com,,\n"
++    report = import_contacts(repo, data)
++    assert report.updated == ["ann@example.com"]
++    assert [e.row for e in report.errors] == [3]
++    assert repo.get("ann@example.com").name == "Ann Lee"
++
++
++def test_failed_row_does_not_block_a_later_row_with_same_email():
++    repo = repo_with()
++    data = HEADER + "Ann Lee,ann@example.com,12,\nAnn Lee,ann@example.com,5551234567,\n"
++    report = import_contacts(repo, data)
++    assert report.created == ["ann@example.com"]
++    assert [(e.row, e.column) for e in report.errors] == [(2, "phone")]
++
++
++def test_short_rows_are_padded_and_extra_cells_ignored():
++    repo = repo_with()
++    report = import_contacts(repo, HEADER + "Ann Lee,ann@example.com\nBob,bob@example.com,,,x\n")
++    assert report.created == ["ann@example.com", "bob@example.com"]
++    assert report.errors == []
++
++
++def test_header_only_file_gives_empty_report():
++    assert import_contacts(repo_with(), HEADER) == ImportReport()
++    assert import_contacts(repo_with(), HEADER.encode()) == ImportReport()
++
++
++def test_export_round_trips_through_import():
++    contacts = [
++        Contact.create(name="Ann, Lee", email="ann@example.com", phone="+15551234567", tags=["vip", "lead"]),
++        Contact.create(name='Bob "B" Stone', email="bob@example.com"),
++    ]
++    repo = repo_with()
++    report = import_contacts(repo, export_csv(contacts).encode())
++    assert report == ImportReport(created=["ann@example.com", "bob@example.com"])
++    assert repo.all() == contacts
++
++
++def test_names_exported_from_package():
++    import contactbook
++
++    for name in ("import_contacts", "ImportReport", "RowIssue", "ImportFileError"):
++        assert name in contactbook.__all__
++        assert hasattr(contactbook, name)
